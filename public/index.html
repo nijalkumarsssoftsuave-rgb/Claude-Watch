@@ -93,8 +93,10 @@
     </section>
 
     <section id="report" aria-label="Statics" hidden>
-      <div id="usage" class="usage" role="group" aria-label="Claude usage" hidden></div>
-      <section id="system" class="account system" aria-label="System usage" hidden></section>
+      <div class="tops">
+        <div id="usage" class="usage" role="group" aria-label="Claude usage" hidden></div>
+        <section id="system" class="account system" aria-label="System usage" hidden></section>
+      </div>
       <div class="bar">
         <div id="ranges" class="ranges" role="group" aria-label="Period"></div>
         <a id="csv" class="tool" href="api/report.csv" download><svg><use href="#i-down"/></svg><span>Download CSV</span></a>
@@ -221,6 +223,19 @@
   <button type="button" id="totop" class="totop" aria-label="Back to top"><svg><use href="#i-up"/></svg></button>
   <div id="toasts" class="toasts"></div>
 
+  <dialog id="limitset" aria-labelledby="lim-title">
+    <div class="sheet">
+      <header>
+        <div id="lim-state" class="state"></div>
+        <button type="button" id="lim-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="lim-title"></h2>
+      <p id="lim-sub" class="lim-sub"></p>
+      <p id="lim-from" class="from-system" title="The rows below count the Claude logs on this computer only. The percent of the limit is for the whole account."></p>
+      <div id="lim-body" class="models"></div>
+      <p id="lim-note" class="lim-note"></p>
+    </div>
+  </dialog>
   <dialog id="alertset" aria-labelledby="a-title">
     <div class="sheet">
       <header>

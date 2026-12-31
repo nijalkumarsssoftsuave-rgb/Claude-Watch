@@ -522,8 +522,9 @@ function createApp({ dataDir, folders, history: watchHistory = true, findFolders
     if (process.platform === 'darwin') execFile('vm_stat', { timeout: 3000 }, (err, out) => { if (!err) macAvailable = vmStatAvailable(out); });
     const cpu = cpuTimes(), all = cpu.all - lastCpu.all, idle = cpu.idle - lastCpu.idle, total = os.totalmem();
     lastCpu = cpu;
+    const used = Math.max(0, total - available());
     samples.push({ t: Date.now(), cpu: all > 0 ? Math.round(1000 * (1 - idle / all)) / 10 : null,      // null: this system tells no CPU times
-      ram: Math.round((1000 * Math.max(0, total - available())) / total) / 10 });
+      ram: Math.round((1000 * used) / total) / 10, used });       // used: bytes in use, so the GB figure comes from the same reading
     while (samples[0].t < Date.now() - 30 * 60_000) samples.shift();      // by age: after the computer slept, old readings would still be there
   };
   const sampler = setInterval(sample, 5000);

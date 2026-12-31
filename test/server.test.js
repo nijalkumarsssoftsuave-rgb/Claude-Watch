@@ -535,7 +535,7 @@ test('CPU and RAM: real numbers on this system, kept only in memory, and macOS R
   assert.deepEqual(Object.keys(s), ['cores', 'total', 'samples']);
   assert.ok(s.cores > 0 && s.total > 0, `${process.platform}: cores and RAM are known`);
   const [one] = s.samples;
-  assert.deepEqual(Object.keys(one), ['t', 'cpu', 'ram']);
+  assert.deepEqual(Object.keys(one), ['t', 'cpu', 'ram', 'used']);
   assert.ok(one.cpu >= 0 && one.cpu <= 100 && one.ram > 0 && one.ram <= 100, `${process.platform}: CPU ${one.cpu}%, RAM ${one.ram}%`);
   assert.ok(!fs.readdirSync(dir).includes('data') || !fs.readdirSync(path.join(dir, 'data')).some(f => /system|cpu|ram/i.test(f)), 'nothing written to disk');
 
