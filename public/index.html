@@ -24,6 +24,7 @@
     <symbol id="i-branch" viewBox="0 0 24 24"><path d="M7 8v8M17 8c0 4-10 3-10 8"/><circle cx="7" cy="5.500" r="2.500"/><circle cx="7" cy="18.500" r="2.500"/><circle cx="17" cy="5.500" r="2.500"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M12 3a6.500 6.500 0 0 0-6.500 6.500c0 5-2 6.500-2 6.500h17s-2-1.500-2-6.500A6.500 6.500 0 0 0 12 3ZM10 20a2.200 2.200 0 0 0 4 0"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9.500 6 6 6-6"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-find" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4.200-4.200"/></symbol>
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V5M6 11l6-6 6 6"/></symbol>
@@ -54,6 +55,7 @@
         <button type="button" id="tab-report">Report</button>
         <button type="button" id="tab-videos">Videos</button>
         <button type="button" id="tab-chat">Chat</button>
+        <button type="button" id="tab-kafa">Kafa Brain</button>
         <button type="button" id="tab-jira">Jira</button>
         <button type="button" id="tab-tools">Connectors &amp; skills</button>
       </nav>
@@ -131,6 +133,17 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <section id="kafa" aria-label="Kafa Brain" hidden>
+      <div id="k-who" class="kwho"></div>
+      <div class="bar kbar">
+        <div id="ksecs" class="ranges" role="group" aria-label="What to show"></div>
+        <span id="kage" class="kage" aria-live="polite"></span>
+        <button type="button" id="krefresh" class="tool">Refresh</button>
+        <button type="button" id="kask" class="tool"><svg aria-hidden="true"><use href="#i-chat"/></svg><span>Ask in Chat</span></button>
+      </div>
+      <div id="kdata" class="kdata"></div>
     </section>
 
     <section id="videos" aria-label="Videos" hidden>
@@ -269,6 +282,26 @@
       </header>
       <h2 id="p-title">Claude Watch on your phone</h2>
       <div id="p-body"></div>
+    </div>
+  </dialog>
+  <dialog id="kitem" aria-labelledby="ki-title">
+    <div class="sheet">
+      <header>
+        <div id="ki-state" class="kchips"></div>
+        <button type="button" id="ki-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="ki-title"></h2>
+      <div id="ki-body"></div>
+    </div>
+  </dialog>
+  <dialog id="kconnect" aria-labelledby="k-title">
+    <div class="sheet">
+      <header>
+        <div id="k-state"></div>
+        <button type="button" id="k-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="k-title">Use the Kafa Brain in your own Claude Code</h2>
+      <div id="k-body"></div>
     </div>
   </dialog>
   <dialog id="replyset" aria-labelledby="r-title">

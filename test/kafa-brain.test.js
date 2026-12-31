@@ -27,7 +27,7 @@ test('reads KAFA_BRAIN_URL and KAFA_BRAIN_TOKEN from the environment first, then
   const file = write(path.join(tempDir(), '.env'), `# Kafa brain\nKAFA_BRAIN_TOKEN="${TOKEN}"\nexport KAFA_BRAIN_URL=http://192.168.1.5:4330/mcp?project=shop\n`);
   assert.deepEqual(settings({ env: {}, file }), { url: 'http://192.168.1.5:4330/mcp?project=shop', token: TOKEN });
   assert.deepEqual(settings({ env: { KAFA_BRAIN_TOKEN: 'b'.repeat(40) }, file }).token, 'b'.repeat(40));
-  assert.deepEqual(settings({ env: {}, file: path.join(tempDir(), 'none'), shared: path.join(tempDir(), 'none') }), { url: URL_OK, token: '' });
+  assert.deepEqual(settings({ env: {}, file: path.join(tempDir(), 'none'), shared: path.join(tempDir(), 'none') }), { url: 'http://192.168.15.40:4330/mcp?project=kafa-ai', token: '' }, 'no setup: the office server, no key');
 });
 
 test('the old names TEAM_BRAIN_URL and TEAM_BRAIN_TOKEN (before the rename to Kafa brain) still work', () => {
@@ -83,12 +83,22 @@ test('check says which tool is missing', async () => {
   await assert.rejects(check({ url: URL_OK, token: TOKEN, fetchFn }), /report/);
 });
 
-test('plain words for a wrong token, a server that is off, and a missing token; the token never shows', async () => {
+test('reading needs no key: then no Authorization goes out, and errors stay readable', async () => {
+  const seen = [];
+  const answer = (status, body) => async (url, o) => { seen.push(o.headers); return { ok: status === 200, status, text: async () => body }; };
+  const ok = JSON.stringify({ jsonrpc: '2.0', id: 1, result: text('found') });
+  assert.equal(await callTool('search', {}, { url: URL_OK, token: '', fetchFn: answer(200, ok) }), 'found');
+  assert.equal('Authorization' in seen[0], false);
+  await assert.rejects(callTool('search', {}, { url: URL_OK, token: '', fetchFn: answer(500, 'broken') }), /answered 500: broken$/);
+  await assert.rejects(callTool('search', {}, { url: URL_OK, token: '', fetchFn: answer(401, 'no') }), /wants a key/);
+  await assert.rejects(sendRecording(ANALYSIS, REVIEW, { sha256: SHA, url: URL_OK, token: '', fetchFn: answer(200, ok) }), /KAFA_BRAIN_TOKEN is missing/);
+});
+
+test('plain words for a wrong token and a server that is off; the token never shows', async () => {
   const wrong = server({}, { status: 401 });
   await assert.rejects(callTool('search', {}, { url: URL_OK, token: TOKEN, fetchFn: wrong.fetchFn }), e => /team token/.test(e.message) && !e.message.includes(TOKEN));
   const off = async () => { const e = new TypeError('fetch failed'); e.cause = { code: 'ECONNREFUSED' }; throw e; };
   await assert.rejects(callTool('search', {}, { url: URL_OK, token: TOKEN, fetchFn: off }), e => /not running/.test(e.message) && e.message.includes('127.0.0.1:4330') && !e.message.includes(TOKEN));
-  await assert.rejects(callTool('search', {}, { url: URL_OK, token: '', fetchFn: off }), /KAFA_BRAIN_TOKEN is missing/);
   await assert.rejects(callTool('search', {}, { url: 'ftp://x/mcp', token: TOKEN, fetchFn: off }), /http/);
 });
 

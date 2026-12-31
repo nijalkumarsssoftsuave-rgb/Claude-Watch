@@ -10,8 +10,8 @@
  * Exception 5 to "send nothing outside the computer" (CLAUDE.md): the question and what the Kafa brain returns go to Anthropic through
  * your own Claude Code, and the question goes to the Kafa brain server for its audit log (header X-Kafa-Question, secrets removed).
  *
- * Who you are: KAFA_BRAIN_KEY (environment, then .env here) makes you User-N; without it, or when the server refuses it, the team token
- * from kafa-brain.json lets you read everything and change nothing. The key goes to Claude in its environment (KAFA_CHAT_AUTH, filled in
+ * Who you are: no key is needed to read. KAFA_BRAIN_KEY (environment, then .env here) makes you User-N; without it, or when the server
+ * refuses it, you read everything and change nothing, with the team token from kafa-brain.json when there is one. The key goes to Claude in its environment (KAFA_CHAT_AUTH, filled in
  * by Claude Code inside --mcp-config), never on its command line, which other users of the computer can see.
  *
  * Claude gets no built-in tools at all (--tools ""), none of your settings, hooks, plugins or MCP servers, and sessions are not saved,
@@ -104,7 +104,7 @@ function rules(me) {
     '- Keep answers short, in plain words. Use Markdown lists or small tables when they help.',
     me && me.handle
       ? `The person asking is ${me.handle}${me.role === 'admin' ? ' (admin)' : ''}.`
-      : 'The person asking has no personal key: they can read everything and change nothing. If they ask for a change, tell them to set KAFA_BRAIN_KEY (the admin gives it) and restart Claude Watch.',
+      : 'The person asking has no personal key: they can read everything and change nothing, and they have no tickets of "their own" here. If they ask for a change, tell them to set KAFA_BRAIN_KEY (the admin gives it) and restart Claude Watch.',
   ].join('\n');
 }
 
@@ -121,6 +121,11 @@ function buildPrompt(turns, question) {
   }
   const note = left ? `(${left} earlier turn${left > 1 ? 's' : ''} of this chat ${left > 1 ? 'were' : 'was'} left out to keep it short.)\n\n` : '';
   return `${parts.length || left ? `Earlier in this chat (oldest first):\n\n${note}${parts.join('\n\n')}\n\n` : ''}Question now:\n${question}`;
+}
+
+/** The server's address as the page may show it: never with a name or password in it. */
+function shownUrl(url) {
+  try { const u = new URL(url); u.username = ''; u.password = ''; return u.toString(); } catch { return ''; }
 }
 
 const failure = (status, message) => Object.assign(new Error(message), { status });
@@ -186,7 +191,7 @@ class Chat {
       const info = (r && r.serverInfo) || {};
       let project = '';
       try { project = new URL(s.url).searchParams.get('project') || ''; } catch { /* none */ }
-      const view = { ok: true, key, handle: m ? m[1] : null, role: m ? (m[2] ? 'admin' : 'developer') : null, project, server: [info.name, info.version].filter(Boolean).join(' ') };
+      const view = { ok: true, key, handle: m ? m[1] : null, role: m ? (m[2] ? 'admin' : 'developer') : null, project, server: [info.name, info.version].filter(Boolean).join(' '), url: shownUrl(s.url) };
       if (warning) view.warning = warning;
       return { view, token, url: s.url, team: s.token };
     };
@@ -195,13 +200,13 @@ class Chat {
     if (personal) {
       try { return build(await init(personal), 'personal', personal); } catch (e) {
         if (!/refused/i.test(e.message)) throw e;
-        warning = 'Your KAFA_BRAIN_KEY was not accepted, so you are reading with the team token and cannot change anything. Ask the admin for a new key.';
+        warning = 'Your KAFA_BRAIN_KEY was not accepted, so you can read everything but not change anything. Ask the admin for a new key.';
       }
     }
-    return build(await init(s.token), 'team', s.token, warning);
+    return build(await init(s.token), s.token ? 'team' : 'none', s.token, warning);
   }
 
-  /** Who you are for the page: { ok, key: 'personal'|'team', handle, role, project, server, warning? } or { ok: false, error }. */
+  /** Who you are for the page: { ok, key: 'personal'|'team'|'none', handle, role, project, server, url, warning? } or { ok: false, error, url }. */
   async identity({ fresh = false } = {}) {
     if (!fresh && this.me && Date.now() - this.meAt < CACHE) return this.me;
     try {
@@ -209,7 +214,8 @@ class Chat {
       this.meAt = Date.now();
       return this.me;
     } catch (e) {
-      return { ok: false, error: reachError(e, this.brain.settings().url) };
+      const { url } = this.brain.settings();
+      return { ok: false, error: reachError(e, url), url: shownUrl(url) };
     }
   }
 
@@ -289,13 +295,14 @@ class Chat {
   run({ chat, turn, prompt, program, conn, secrets }) {
     const tools = toolsFor(conn.view);
     const mcp = { mcpServers: { 'kafa-brain': { type: 'http', url: conn.url,
-      headers: { Authorization: 'Bearer ${KAFA_CHAT_AUTH}', 'X-Kafa-Client': 'claude-watch-chat', 'X-Kafa-Question': '${KAFA_CHAT_QUESTION}' } } } };
+      headers: { ...(conn.token ? { Authorization: 'Bearer ${KAFA_CHAT_AUTH}' } : {}), 'X-Kafa-Client': 'claude-watch-chat', 'X-Kafa-Question': '${KAFA_CHAT_QUESTION}' } } } };
     const args = [...program.args, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--no-session-persistence',
       '--setting-sources', '', '--strict-mcp-config', '--settings', JSON.stringify({ disableAllHooks: true, cleanupPeriodDays: 36500 }),
       '--tools', '', '--mcp-config', JSON.stringify(mcp), '--allowedTools', tools.allowed.join(','), '--disallowedTools', tools.disallowed.join(','),
       '--max-turns', '25', '--append-system-prompt', rules(conn.view), ...(this.model ? ['--model', this.model] : [])];
-    const env = { ...cleanEnv('', this.env), KAFA_CHAT_AUTH: conn.token, KAFA_CHAT_QUESTION: encodeURIComponent(turn.q.slice(0, 300)) };
+    const env = { ...cleanEnv('', this.env), ...(conn.token ? { KAFA_CHAT_AUTH: conn.token } : {}), KAFA_CHAT_QUESTION: encodeURIComponent(turn.q.slice(0, 300)) };
     delete env.KAFA_BRAIN_KEY;
+    if (!conn.token) delete env.KAFA_CHAT_AUTH;
     const started = Date.now();
     const cur = { id: chat.id, turn, child: null, reason: '' };
     this.current = cur;

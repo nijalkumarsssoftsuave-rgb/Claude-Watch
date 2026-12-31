@@ -8,8 +8,9 @@
  * Settings, each one from the first place that has it: the environment, .env here, then kafa-brain.json here.
  *   kafa-brain.json  {"url", "token"}: goes into the bundle (bundle.js), so every developer's Claude Watch finds the server
  *                    with no setup. The team token in it is shared with the team on purpose, like .mcp.json in the repos.
- *   KAFA_BRAIN_URL    default http://127.0.0.1:4330/mcp?project=kafa-ai (only right on the computer that runs the server)
- *   KAFA_BRAIN_TOKEN  the team token (KAFA_TOKEN in ../kafa-brain/.env). Never printed.
+ *   KAFA_BRAIN_URL    default http://192.168.15.40:4330/mcp?project=kafa-ai (the server on the office network)
+ *   KAFA_BRAIN_TOKEN  the team token (KAFA_TOKEN in ../kafa-brain/.env). Never printed. Reading works without one (2026-12-31:
+ *                     "No key needed. You only need the office network"); sending a client call still needs it.
  * One request per call, nothing runs by itself: every tool call that reads or writes wakes Neon for a few minutes.
  *
  * Client calls (the user's choice, 2026-12-30: "Review, then publish", "Everything as text"): after someone who was on the call
@@ -25,7 +26,7 @@ const path = require('node:path');
 
 const ENV_FILE = path.join(__dirname, '.env');
 const SHARED_FILE = path.join(__dirname, 'kafa-brain.json');
-const DEFAULT_URL = 'http://127.0.0.1:4330/mcp?project=kafa-ai';
+const DEFAULT_URL = 'http://192.168.15.40:4330/mcp?project=kafa-ai';
 const WAIT = 60_000;                               // the server waits for Neon, and a sleeping Neon takes a few seconds to wake
 const TOOLS = ['get_context', 'search', 'get_entry', 'report'];
 
@@ -45,7 +46,7 @@ function readShared(file = SHARED_FILE) {
   try { const j = JSON.parse(fs.readFileSync(file, 'utf8')); return j && typeof j === 'object' ? j : {}; } catch { return {}; }
 }
 
-/** Where the server is and the team token. */
+/** Where the server is, and the team token ('' when there is none: then you can only read). */
 function settings({ env = process.env, file = ENV_FILE, shared = SHARED_FILE } = {}) {
   const team = readShared(shared);
   // TEAM_BRAIN_* are the names from before the rename to Kafa brain (2026-12-30); an old .env keeps working.
@@ -62,13 +63,12 @@ async function rpc(method, params, { url, token, fetchFn = fetch, timeout = WAIT
   let u;
   try { u = new URL(url); } catch { throw new Error('KAFA_BRAIN_URL is not a valid http:// address.'); }
   if (!/^https?:$/.test(u.protocol)) throw new Error('KAFA_BRAIN_URL must start with http:// or https://');
-  if (!token) throw new Error(`KAFA_BRAIN_TOKEN is missing. Put it in kafa-brain.json next to this file (ask whoever runs the Kafa Brain server)`);
-  const hide = s => String(s).split(token).join('****');
+  const hide = s => (token ? String(s).split(token).join('****') : String(s));
   let res, body;
   try {
     res = await fetchFn(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
       signal: AbortSignal.timeout(timeout),
     });
@@ -79,6 +79,7 @@ async function rpc(method, params, { url, token, fetchFn = fetch, timeout = WAIT
     if (code === 'TimeoutError') throw new Error(`The Kafa Brain server at ${u.host} did not answer within ${timeout / 1000} s.`);
     throw new Error(hide(`Could not reach the Kafa Brain server at ${u.host}: ${code || e.message}`));
   }
+  if (res.status === 401 && !token) throw new Error('The Kafa Brain server wants a key for this. Ask whoever runs it for the team token and put it in kafa-brain.json.');
   if (res.status === 401) throw new Error('The Kafa Brain server refused the team token. Copy KAFA_TOKEN from kafa-brain/.env into KAFA_BRAIN_TOKEN.');
   if (res.status === 403) throw new Error(`The Kafa Brain server refused this project (${u.searchParams.get('project') || 'none'}). It must be listed in kafa-brain/config/rules.json.`);
   if (!res.ok) throw new Error(hide(`The Kafa Brain server answered ${res.status}: ${body.slice(0, 200)}`));

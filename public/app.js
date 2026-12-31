@@ -1645,7 +1645,7 @@ vDraw();
 
 // ---------------------------------------------------------------- start
 
-const PAGES = ['now', 'report', 'videos', 'chat', 'jira', 'tools'];
+const PAGES = ['now', 'report', 'videos', 'chat', 'kafa', 'jira', 'tools'];
 let page = '';             // the tab that shows now: one of PAGES
 // ---------------------------------------------------------------- the Chat tab (chat.js): your own Claude answers from the Kafa brain
 
@@ -1825,14 +1825,367 @@ $('c-q').oninput = cCount;
 $('c-stop').onclick = async () => { if (chat.id) try { await cPost('api/chat/stop', { id: chat.id }); } catch { /* it ended already */ } await chatOne(); cDraw(); cPoll(); };
 $('c-new').onclick = () => { chat.id = null; chat.data = null; chat.error = ''; chat.drawn = ''; cDraw(); $('c-q').focus(); };
 
-/** Shows a tab. The name comes from the address: "", "report", "videos", "chat", "jira" or "jira=SHOP-12" for one ticket, "tools". */
+// ---------------------------------------------------------------- the Kafa Brain tab
+
+/** How to use the same Kafa brain in your own Claude Code: a command or a file, each with a Copy button. */
+function openConnect() {
+  const me = chat.me, { url } = me;                              // the button is only there when the address is known
+  const block = (head, about, text) => {
+    const copy = button('p-btn', 'Copy', async () => {
+      try { await navigator.clipboard.writeText(text); setText(copy, 'Copied'); } catch { setText(copy, 'Select it to copy'); }
+      setTimeout(() => setText(copy, 'Copy'), 1500);
+    });
+    copy.setAttribute('aria-label', `Copy: ${head}`);
+    return el('div', 'p-box', el('div', 'khead', el('h3', '', head), copy), el('p', '', about), el('pre', 'ccode', el('code', '', text)));
+  };
+  $('k-state').replaceChildren(el('span', 'state', el('i', `p-dot${me.ok ? ' on' : ''}`), me.ok ? 'Connected' : 'Not reachable'));
+  $('k-body').replaceChildren(
+    el('p', '', 'No key needed. You only need the office network. This tab is connected by itself; the steps below are for Claude Code in your projects.'),
+    block('Option 1: one command', 'Run it in a terminal.', `claude mcp add --transport http kafa-brain "${url}"`),
+    block('Option 2: a .mcp.json file', 'Put it in your project folder, open the project in Claude Code and approve kafa-brain when it asks.',
+      JSON.stringify({ mcpServers: { 'kafa-brain': { type: 'http', url } } }, null, 2)),
+    el('div', 'p-box', el('h3', '', 'Check that it works'), el('p', '', 'Type /mcp in Claude Code: kafa-brain should show as connected. Then ask, for example, “Who is working on which ticket?”')));
+  if (!$('kconnect').open) $('kconnect').showModal();
+}
+$('k-close').onclick = () => $('kconnect').close();
+$('kconnect').onclick = e => { if (e.target === $('kconnect')) $('kconnect').close(); };
+
+// The data of the Kafa brain (kafa-data.js), read without Claude. It is read when a section or a row is opened, or by Refresh, never by itself.
+
+const KSECS = { overview: 'Overview', calls: 'Client calls', requirements: 'Requirements', tickets: 'Tickets', team: 'Team', notes: 'Notes' };
+const KWORDS = { todo: 'To do', in_progress: 'In progress', in_review: 'In review', blocked: 'Blocked', done: 'Done', requirement: 'Requirement', decision: 'Decision', action_item: 'Action item',
+  change: 'Change', fact: 'Fact', question: 'Question', agreed: 'Agreed', asked: 'Asked', rejected: 'Rejected', open: 'Open', superseded: 'Replaced' };
+const KSTATUS = ['todo', 'in_progress', 'in_review', 'blocked', 'done'];
+const KKINDS = ['requirement', 'decision', 'action_item', 'change', 'question', 'fact'];
+const KSTANCE = ['agreed', 'asked', 'open', 'rejected'];
+const kafa = { sec: 'overview', drawn: '', shown: false, last: {}, data: {}, error: {}, busy: {}, item: 0,
+  f: { calls: { text: '' }, requirements: { kind: 'requirement', stance: '', topic: '', old: false, text: '' }, tickets: { status: '', who: '', prio: '', text: '' }, team: { text: '' }, notes: { type: '', text: '' } } };
+
+const kWord = v => KWORDS[v] || (v ? (v[0].toUpperCase() + v.slice(1)).replace(/_/g, ' ') : '–');
+const kPlural = v => (v === 'requirement' ? 'Requirements' : v === 'decision' ? 'Decisions' : v === 'action_item' ? 'Action items' : `${kWord(v)}s`);
+const kSum = (rows, test = () => true) => (rows || []).filter(test).reduce((n, r) => n + r.count, 0);
+const kUnsettled = r => r.stance === 'asked' || r.stance === 'open';
+const kCurrent = r => r.state !== 'superseded';
+function kDay(v) {
+  const only = /^(\d{4})-(\d\d)-(\d\d)$/.exec(v || ''), d = only ? new Date(+only[1], only[2] - 1, +only[3]) : new Date(v || NaN);
+  return isNaN(d) ? v || '–' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+const kTime = v => (/^\d{4}-\d\d-\d\d$/.test(v || '') || isNaN(new Date(v || NaN)) ? kDay(v) : clockTime(v));
+const kChip = v => el('span', `kchip k-${v}`, el('i'), kWord(v));
+const kPerson = r => r.assignee_name || r.assignee || 'Nobody yet';
+/** Each name once; voices nobody named are counted together. */
+function kPeople(v) {
+  const all = [...new Set(String(v || '').split(/\s*,\s*/).filter(Boolean))], named = all.filter(n => !/^unknown voice/i.test(n)), rest = all.length - named.length;
+  return [...named, ...(rest ? [many(rest, 'unknown voice')] : [])].join(', ');
+}
+const kCallName = v => `Call ${/^\d/.test(v) ? '#' : ''}${v}`;
+
+/** Which rows the server is asked for. With more than 200, one status or kind is asked for by itself, so that its rows are all there. */
+function kOnly() {
+  if (kafa.sec === 'requirements') return kafa.f.requirements.kind;            // one call alone can have over 1,000 facts
+  const all = kafa.data[`${kafa.sec}:`], status = kafa.f.tickets.status;
+  return kafa.sec === 'tickets' && all && all.total > all.rows.length && status !== 'unfinished' ? status : '';
+}
+const kKey = () => `${kafa.sec}:${kOnly()}`;
+
+async function kFetch(url) {
+  let r;
+  try { r = await fetch(url, { cache: 'no-store' }); } catch { throw new Error('Claude Watch is not running. Start it again, then reload this page.'); }
+  const text = await r.text();
+  if (r.ok) return JSON.parse(text);
+  let error = text;
+  try { error = JSON.parse(text).error; } catch { /* plain text already */ }
+  throw new Error(error || `Claude Watch answered ${r.status}.`);
+}
+async function kLoad(fresh) {
+  const sec = kafa.sec, only = kOnly(), key = kKey();
+  if (kafa.busy[key] || chat.blocked || !chat.me || !chat.me.ok) return kDraw();
+  kafa.busy[key] = true;
+  delete kafa.error[key];
+  kDraw();
+  try { kafa.data[key] = await kFetch(`api/kafa/section?name=${sec}&only=${only}${fresh ? '&fresh=1' : ''}`); } catch (e) { kafa.error[key] = e.message; }
+  kafa.busy[key] = false;
+  if (sec !== kafa.sec) return undefined;
+  // The first answer can show that there are over 200 rows: then the chosen status or kind is asked for by itself.
+  if (key !== kKey() && !kafa.data[kKey()] && !kafa.error[kKey()]) return kLoad();
+  return kDraw();
+}
+/** Opens a section, with filters when a number or a bar was pressed. */
+function kGo(sec, filters) {
+  if (filters) Object.assign(kafa.f[sec], { kind: '', stance: '', topic: '', status: '', who: '', prio: '', type: '', text: '', old: false }, filters);
+  const hash = sec === 'overview' ? 'kafa' : `kafa/${sec}`;
+  if (location.hash.slice(1) === hash) { kDraw(); kLoad(); } else location.hash = hash;
+}
+/** Opens the tab: first the quick check that the Kafa brain answers, then the data. */
+async function kOpenTab(sec) {
+  kafa.sec = Object.hasOwn(KSECS, sec || '') ? sec : 'overview';
+  kDraw();
+  if (!chat.me || !chat.me.ok) { await loadChat(); }
+  kLoad();
+}
+
+const kEmpty = (title, text) => el('div', 'kempty', el('b', '', title), el('span', '', text));
+function kTable(cols, rows, open) {
+  const body = rows.map(r => {
+    const tr = el('tr', open ? 'kopen' : '', ...cols.map(([name, cell, cls], i) => {
+      const inside = cell(r), td = el('td', cls || '', ...(i === 0 && open ? [] : [inside]));
+      if (i === 0 && open) { const b = button('kname', '', e => { e.stopPropagation(); open(r); }); b.append(inside); td.append(b); }
+      td.dataset.label = name;
+      return td;
+    }));
+    if (open) tr.onclick = () => { if (!String(getSelection())) open(r); };
+    return tr;
+  });
+  return el('div', 'card', el('table', 'ktable', el('thead', '', el('tr', '', ...cols.map(([name, , cls]) => el('th', cls || '', name)))), el('tbody', '', ...body)));
+}
+/** One picture: a bar for each group, its number beside it. A bar opens the list behind it. */
+function kBars(title, about, rows, none) {
+  const top = Math.max(...rows.map(r => r.n), 1), all = rows.reduce((n, r) => n + r.n, 0);
+  return el('div', 'card chart kchart', el('h2', '', title), el('p', '', about), all ? el('div', 'kbars', ...rows.map(r => {
+    const b = button('kbarrow', '', r.go), fill = el('i');
+    fill.style.width = `${(r.n / top) * 100}%`;
+    b.append(el('span', '', r.label), el('span', 'ktrack', fill), el('b', '', r.n.toLocaleString('en')));
+    b.setAttribute('aria-label', `${r.label}: ${r.n}. Show them`);
+    b.title = `${Math.round((r.n / all) * 100)}% of ${all.toLocaleString('en')}`;
+    return b;
+  })) : el('p', 'knone', none));
+}
+function kSelect(label, value, options, change) {
+  const s = el('select', 'ksel', ...options.map(([v, t]) => { const o = el('option', '', t); o.value = v; return o; }));
+  s.setAttribute('aria-label', label);
+  s.value = value;
+  s.onchange = () => change(s.value);
+  s.classList.toggle('on', !!value);
+  return el('span', 'kselbox', s, icon('chevron'));                               // our own arrow: the browser's own sits on the edge
+}
+/** Buttons with a number each: the groups of a list. */
+const kStrip = (label, value, options, change) => {
+  const box = el('div', 'kstrip', ...options.map(([v, t, n]) => { const b = button('', '', () => change(v)); b.append(el('b', '', n.toLocaleString('en')), el('span', '', t)); b.setAttribute('aria-pressed', String(v === value)); b.dataset.key = `strip ${v}`; return b; }));
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', label);
+  return box;
+};
+
+/** Grey rows where a list will be. */
+const kWait = () => el('div', 'card kskels', ...[0, 1, 2, 3, 4].map(() => el('i')));
+/** A list with its filters. Typing changes only the rows, so the search box keeps its cursor. */
+function kList({ f, d, strip, selects = [], rest = [], test, words, cols, open, none, noun, nouns, more = '' }) {
+  const out = el('div', 'krows'), find = el('input', 'kfind');
+  const rows = () => {
+    if (d.wait) return out.replaceChildren(el('p', 'kcount', 'Reading…'), kWait());
+    const q = f.text.trim().toLowerCase();
+    const hit = d.rows.filter(r => test(r) && (!q || words(r).join(' ').toLowerCase().includes(q)));
+    const cut = d.total > d.rows.length ? ` The newest ${d.rows.length} of ${d.total.toLocaleString('en')} are loaded.${more}` : '';
+    out.replaceChildren(el('p', 'kcount', `${many(hit.length, noun, nouns)}${hit.length === d.rows.length ? '' : ` of ${d.rows.length} match`}.${cut}`),
+      hit.length ? kTable(cols, hit, open) : el('div', 'card', d.rows.length ? kEmpty('Nothing matches', 'Change the filters or the search words.') : kEmpty(...none)));
+    return undefined;
+  };
+  find.type = 'search';
+  find.placeholder = 'Search in this list';
+  find.setAttribute('aria-label', 'Search in this list');
+  find.value = f.text;
+  find.oninput = () => { f.text = find.value; rows(); };
+  rows();
+  return [strip || '', el('div', 'kfilters', find, ...selects, ...rest), out];
+}
+const kValues = (rows, key) => [...new Set(rows.map(r => r[key]).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+const KVIEWS = {
+  overview(d) {
+    const items = d.items.filter(kCurrent), st = v => kSum(d.status, r => r.status === v), all = kSum(d.status);
+    const req = r => r.kind === 'requirement', tile = (name, n, about, go, cls) => { const b = button(`tile ktile ${cls || ''}`, '', go); b.append(el('span', '', name), el('strong', '', n.toLocaleString('en')), el('em', '', about)); return b; };
+    const reqs = kSum(items, req), latest = d.calls.rows[0];
+    const empty = !all && !d.calls.total && !d.notes && !d.items.length;
+    return [
+      empty ? el('div', 'kinfo', el('b', '', 'The Kafa brain is connected, but it has no calls, tickets or notes yet.'), ' The numbers fill in when your team adds them; press Refresh to look again.') : '',
+      el('div', 'tiles ktiles',
+        tile('Client calls', d.calls.total, latest ? `latest ${kDay(latest.call_date)}` : 'none yet', () => kGo('calls', {})),
+        tile('Open requirements', kSum(items, r => req(r) && kUnsettled(r)), `not settled, of ${reqs.toLocaleString('en')}`, () => kGo('requirements', { kind: 'requirement', stance: 'unsettled' })),
+        tile('Decisions', kSum(items, r => r.kind === 'decision'), 'still valid', () => kGo('requirements', { kind: 'decision' })),
+        tile('Open tickets', all - st('done'), `${st('done').toLocaleString('en')} done`, () => kGo('tickets', { status: 'unfinished' })),
+        tile('Blocked tickets', st('blocked'), st('blocked') ? 'need help' : 'nothing is blocked', () => kGo('tickets', { status: 'blocked' }), st('blocked') ? 'kred' : ''),
+        tile('Notes', d.notes, 'decisions, setup, fixes', () => kGo('notes', {}))),
+      el('div', 'ktwo',
+        kBars('Tickets by status', many(all, 'ticket'), KSTATUS.map(s => ({ label: kWord(s), n: st(s), go: () => kGo('tickets', { status: s }) })), 'No tickets yet.'),
+        kBars('Requirements by answer', 'What was agreed with the client', KSTANCE.map(s => ({ label: kWord(s), n: kSum(items, r => req(r) && r.stance === s), go: () => kGo('requirements', { kind: 'requirement', stance: s }) })), 'No requirements yet.')),
+      el('div', 'ktwo',
+        el('div', 'card chart kchart', el('h2', '', 'Latest ticket activity'), d.events.length ? el('ul', 'kfeed', ...d.events.map(e => kEvent(e, true))) : el('p', 'knone', 'No activity yet.')),
+        el('div', 'card chart kchart', el('h2', '', 'Latest client calls'), d.calls.rows.length ? el('ul', 'kfeed', ...d.calls.rows.map(c => el('li', '', button('link', c.title || kCallName(c.call), () => kItem('call', c)), el('small', '', [kDay(c.call_date), c.duration_min && `${c.duration_min} min`, kPeople(c.participants)].filter(Boolean).join(' · '))))) : el('p', 'knone', 'No calls yet.'))),
+    ];
+  },
+  calls: d => kList({ f: kafa.f.calls, d, noun: 'call', test: () => true, words: r => [r.title, r.participants, r.summary, r.kind],
+    none: ['No client calls yet', 'A call appears here after someone checks it in the Videos tab and sends it to the Kafa brain.'], open: r => kItem('call', r),
+    cols: [['Call', r => el('span', '', r.title || kCallName(r.call), el('small', '', r.summary.length > 160 ? `${r.summary.slice(0, 160)}…` : r.summary)), 'kwide'], ['Date', r => kDay(r.call_date)], ['Length', r => (r.duration_min ? `${r.duration_min} min` : '–')],
+      ['Participants', r => kPeople(r.participants) || '–', 'kmid'], ['Checked by', r => r.reviewed_by || '–', 'kmid']] }),
+  requirements(d) {
+    const f = kafa.f.requirements, set = o => { Object.assign(f, o); kDraw(); if (!kafa.data[kKey()]) kLoad(); };
+    const count = k => kSum(d.items, r => (!k || r.kind === k) && (f.old || kCurrent(r)));
+    const old = el('input');
+    old.type = 'checkbox';
+    old.dataset.key = 'replaced';
+    old.checked = f.old;
+    old.onchange = () => set({ old: old.checked });
+    return kList({ f, d, noun: 'item', more: f.kind ? '' : ' Choose a kind to load more of it.',
+      strip: kStrip('Kind', f.kind, [...KKINDS.map(k => [k, kPlural(k), count(k)]), ['', 'Everything', count('')]], v => set({ kind: v, stance: v && v !== 'requirement' ? '' : f.stance, topic: '' })),
+      selects: [f.kind && f.kind !== 'requirement' ? '' : kSelect('Answer', f.stance, [['', 'Every answer'], ['unsettled', 'Not settled (asked or open)'], ...KSTANCE.map(s => [s, kWord(s)])], v => set({ stance: v })),
+        kSelect('Topic', f.topic, [['', 'Every topic'], ...kValues(d.rows, 'topic').concat(f.topic && !d.rows.some(r => r.topic === f.topic) ? [f.topic] : []).map(t => [t, t])], v => set({ topic: v }))],
+      rest: [el('label', 'kcheck', old, 'Show replaced ones')],
+      test: r => (!f.kind || r.kind === f.kind) && (!f.stance || (f.stance === 'unsettled' ? kUnsettled(r) : r.stance === f.stance)) && (!f.topic || r.topic === f.topic) && (f.old || kCurrent(r)),
+      words: r => [r.statement, r.quote, r.topic, r.said_by, r.call_title], none: ['No requirements or decisions yet', 'They come from the client calls: what was asked, agreed and decided, with the exact quote.'], open: r => kItem('statement', r),
+      cols: [['What', r => el('span', '', r.statement, el('small', '', r.call_title || kCallName(r.call))), 'kwide'], ['Kind', r => kWord(r.kind)], ['Answer', r => el('span', 'kchips', r.stance ? kChip(r.stance) : '–', kCurrent(r) ? '' : kChip('superseded'))],
+        ['Topic', r => r.topic || '–', 'kmid'], ['Said by', r => r.said_by || '–'], ['Date', r => kDay(r.call_date)]] });
+  },
+  tickets(d) {
+    const f = kafa.f.tickets, set = o => { Object.assign(f, o); kDraw(); if (!kafa.data[kKey()]) kLoad(); };
+    const n = s => kSum(d.status, r => r.status === s);
+    const people = [...new Map(d.rows.filter(r => r.assignee).map(r => [r.assignee, kPerson(r)]))].sort((a, b) => a[1].localeCompare(b[1]));
+    if (f.who && f.who !== '-' && !people.some(([h]) => h === f.who)) people.push([f.who, f.who]);
+    return kList({ f, d, noun: 'ticket', more: f.status && f.status !== 'unfinished' ? '' : ' Choose a status to load more of it.',
+      strip: kStrip('Status', f.status, [['', 'All', kSum(d.status)], ['unfinished', 'Not done', kSum(d.status) - n('done')], ...KSTATUS.map(s => [s, kWord(s), n(s)])], v => set({ status: v })),
+      selects: [kSelect('Person', f.who, [['', 'Everyone'], ['-', 'Nobody yet'], ...people], v => set({ who: v })),
+        kSelect('Priority', f.prio, [['', 'Every priority'], ...kValues(d.rows, 'priority').map(p => [p, kWord(p)])], v => set({ prio: v }))],
+      test: r => (!f.status || (f.status === 'unfinished' ? r.status !== 'done' : r.status === f.status)) && (!f.who || (f.who === '-' ? !r.assignee : r.assignee === f.who)) && (!f.prio || r.priority === f.prio),
+      words: r => [r.ref, r.summary, r.assignee, r.assignee_name, r.labels, r.jira_key, r.status_note], none: ['No tickets yet', 'Tickets appear here when an admin adds them to the Kafa brain.'], open: r => kItem('ticket', r),
+      cols: [['Ticket', r => el('span', '', r.summary || r.ref, el('small', '', [r.ref, r.issue_type, r.status_note].filter(Boolean).join(' · '))), 'kwide'], ['Status', r => kChip(r.status)], ['Person', kPerson], ['Priority', r => kWord(r.priority)],
+        ['Due', r => kDay(r.due_date)], ['Changed', r => kTime(r.updated_at)]] });
+  },
+  team(d) {
+    const num = key => [kWord(key === 'done_tickets' ? 'done' : key), r => (Number(r[key]) || 0).toLocaleString('en'), 'knum'];
+    return kList({ f: kafa.f.team, d, noun: 'person', nouns: 'people', test: () => true, words: r => [r.handle, r.name, r.role, r.last_activity], none: ['Nobody is listed yet', 'An admin adds people to the Kafa brain.'], open: r => kGo('tickets', { who: r.handle }),
+      cols: [['Person', r => el('span', '', r.name || r.handle, el('small', '', [r.name && r.handle, kWord(r.role), r.active === 'false' && 'not active'].filter(Boolean).join(' · ')))], num('todo'), num('in_progress'), num('in_review'), num('blocked'), num('done_tickets'),
+        ['Last activity', r => (r.last_activity_at ? el('span', '', kTime(r.last_activity_at), el('small', '', r.last_activity)) : 'None yet'), 'kmid']] });
+  },
+  notes(d) {
+    const f = kafa.f.notes;
+    return kList({ f, d, noun: 'note', selects: [kSelect('Type', f.type, [['', 'Every type'], ...kValues(d.rows, 'type').map(t => [t, kWord(t)])], v => { f.type = v; kDraw(); })],
+      test: r => !f.type || r.type === f.type, words: r => [r.title, r.topic, r.content, r.tags, r.author], none: ['No notes yet', 'Decisions, setup steps and fixes that your team saves with Claude Code appear here.'], open: r => kItem('note', r),
+      cols: [['Note', r => el('span', '', r.title || r.topic, el('small', '', r.content.length > 160 ? `${r.content.slice(0, 160)}…` : r.content)), 'kwide'], ['Type', r => kWord(r.type)], ['Topic', r => r.topic || '–', 'kmid'], ['Author', r => r.author || '–'], ['Changed', r => kTime(r.updated_at)]] });
+  },
+};
+
+function kEvent(e, named) {
+  const move = e.from_value && e.to_value ? `${kWord(e.from_value)} → ${kWord(e.to_value)}` : kWord(e.to_value || e.kind);
+  return el('li', '', el('span', '', named ? button('link', e.ref, () => kItem('ticket', { ref: e.ref, summary: e.ticket_summary })) : null, `${named ? ' ' : ''}${kWord(e.kind)}${e.to_value ? `: ${move}` : ''}`),
+    named && e.ticket_summary ? el('span', 'ksoft', e.ticket_summary) : null, e.note ? el('span', 'ksoft', e.note) : null, el('small', '', [e.by, kTime(e.at)].filter(Boolean).join(' · ')));
+}
+
+/** The line at the top: connected or not, and how to connect your own Claude Code. */
+function kWho() {
+  const me = chat.me, who = $('k-who');
+  if (chat.blocked) who.replaceChildren(el('div', 'cwarn', 'The Kafa Brain tab works only on the computer where Claude Watch runs.'));
+  else if (!me) who.replaceChildren();
+  else if (!me.ok) who.replaceChildren(el('div', 'cwarn', el('span', '', me.error), button('link', 'Check again', async () => { await loadChat(true); kLoad(); }), me.url ? button('link', 'How to connect', openConnect) : null));
+  else {
+    who.replaceChildren(el('div', 'kline', el('i', 'p-dot on'),
+      el('span', '', el('b', '', 'Connected'), ` · project ${me.project} · `, me.handle ? `you are ${me.handle}${me.role === 'admin' ? ' (admin)' : ''}` : 'reading only, no key needed'),
+      button('p-btn', 'How to connect', openConnect)));
+  }
+}
+function kDraw() {
+  kWho();
+  const sec = kafa.sec, key = kKey(), d = kafa.data[key], error = kafa.error[key], busy = kafa.busy[key], me = chat.me;
+  // The buttons stay, so that the chosen one glides; on a phone it is moved into sight.
+  const secs = $('ksecs');
+  if (!secs.children.length) secs.append(...Object.entries(KSECS).map(([id, name]) => { const b = button('', name, () => kGo(id)); b.dataset.sec = id; return b; }));
+  for (const b of secs.children) b.setAttribute('aria-pressed', String(b.dataset.sec === sec));
+  const box = $('kdata'), same = kafa.drawn === sec, had = document.activeElement.closest('[data-key], [aria-label]');      // an open list has the focus on its option
+  const back = same && had && box.contains(had) ? had.dataset.key || had.getAttribute('aria-label') : '';
+  const strip = box.querySelector('.kstrip'), left = same && strip ? strip.scrollLeft : null;
+  if (!same) kSeen(secs, secs.querySelector('[aria-pressed="true"]'));
+  $('krefresh').disabled = !!busy || !me || !me.ok;
+  setText($('kage'), busy ? 'Reading…' : d ? `Read at ${new Date(d.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : '');
+  const parts = [], wait = !d && !error && kafa.last[sec] && me && me.ok;
+  if (error) parts.push(el('div', 'cerr', el('span', '', error), button('link', 'Try again', () => kLoad())));
+  if (d) { parts.push(...KVIEWS[sec](d)); kafa.last[sec] = d; }
+  else if (wait) parts.push(...KVIEWS[sec]({ ...kafa.last[sec], wait: true }));        // the numbers and filters stay while the rows are read
+  else if (chat.blocked || (me && !me.ok)) parts.push(el('div', 'card', kEmpty('No data to show', chat.blocked ? 'Open Claude Watch on the computer where it runs.' : 'The data appears here when the Kafa brain can be reached.')));
+  else if (!error) parts.push(sec === 'overview' ? el('div', 'tiles ktiles', ...[0, 1, 2, 3, 4, 5].map(() => el('i', 'kskel'))) : '', kWait());
+  box.classList.toggle('still', same && kafa.shown);                                // only a new section comes in with a movement
+  box.replaceChildren(...parts.filter(Boolean));
+  kafa.drawn = sec;
+  kafa.shown = !!(d || wait);
+  const now = box.querySelector('.kstrip');
+  if (now && left !== null) now.scrollLeft = left;
+  if (now) kSeen(now, now.querySelector('[aria-pressed="true"]'));
+  if (back) { const e = [...box.querySelectorAll('button, select, input')].find(x => (x.dataset.key || x.getAttribute('aria-label')) === back); if (e) e.focus({ preventScroll: true }); }
+}
+/** Moves a row of buttons sideways until `b` is in sight, and never the page. */
+function kSeen(row, b) {
+  if (!b || row.scrollWidth <= row.clientWidth) return;
+  const a = row.getBoundingClientRect(), r = b.getBoundingClientRect();
+  if (r.left < a.left + 8) row.scrollLeft -= a.left + 24 - r.left; else if (r.right > a.right - 8) row.scrollLeft += r.right - a.right + 24;
+}
+
+/** The words of a tool, whatever their form: JSON as a list of names and values, anything else as text. */
+function kText(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return md(text); }
+  const show = x => {
+    if (Array.isArray(x)) return el('ul', 'kjson', ...x.map(y => el('li', '', show(y))));
+    if (x && typeof x === 'object') return el('dl', 'facts', ...Object.entries(x).filter(([, y]) => y !== null && y !== '' && !(Array.isArray(y) && !y.length)).flatMap(([k, y]) => [el('dt', '', kWord(k)), el('dd', '', show(y))]));
+    return String(x);
+  };
+  return [show(v)];
+}
+const kFacts = pairs => el('dl', 'facts', ...pairs.filter(([, v]) => v && v !== '–').flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v)]));
+const kQuote = r => (r.quote ? el('blockquote', 'kquote', `“${r.quote}”`, el('small', '', [r.said_by, r.side, r.t && `at ${r.t}`].filter(Boolean).join(' · '))) : null);
+
+/** One call, statement, ticket or note in a window. What the list already knows is there at once; the rest is read then. */
+async function kItem(kind, r) {
+  const mine = ++kafa.item, body = $('ki-body');
+  const say = (...x) => { if (mine === kafa.item) body.replaceChildren(...x.filter(Boolean)); };
+  const facts = {
+    call: () => kFacts([['Date', kDay(r.call_date)], ['Length', r.duration_min && `${r.duration_min} min`], ['Participants', kPeople(r.participants)], ['Checked by', r.reviewed_by], ['Summary', r.summary]]),
+    ticket: () => kFacts([['Person', r.status && kPerson(r)], ['Priority', r.priority && kWord(r.priority)], ['Type', r.issue_type], ['Labels', r.labels], ['Due', kDay(r.due_date)], ['Jira', [r.jira_key, r.jira_status].filter(Boolean).join(' · ')], ['Note', r.status_note]]),
+    note: () => kFacts([['Topic', r.topic], ['Author', r.author], ['Changed', kTime(r.updated_at)], ['Tags', r.tags]]),
+    statement: () => kFacts([['Topic', r.topic], ['Said by', [r.said_by, r.side].filter(Boolean).join(' · ')], ['Time', r.t], ['Call', r.call_title || kCallName(r.call)], ['Date', kDay(r.call_date)]]),
+  }[kind];
+  $('ki-title').textContent = { call: r.title || kCallName(r.call || ''), ticket: `${r.ref}${r.summary ? ` · ${r.summary}` : ''}`, note: r.title || r.topic, statement: r.statement }[kind];
+  $('ki-state').replaceChildren(...(kind === 'ticket' ? [r.status ? kChip(r.status) : 'Ticket'] : kind === 'statement' ? [kChip(r.kind), r.stance && r.stance !== r.kind ? kChip(r.stance) : '', kCurrent(r) ? '' : kChip('superseded')].filter(Boolean) : [kChip(kind === 'call' ? 'client call' : r.type)]));
+  const dialog = $('kitem');
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  if (kind === 'statement') return say(kQuote(r), facts(), button('p-btn', 'Open the call', () => kItem('call', { call: r.call, title: r.call_title, call_date: r.call_date })));
+  say(facts(), el('div', 'cwait', el('i'), 'Reading the rest…'));
+  let d;
+  try { d = await kFetch(`api/kafa/item?kind=${kind}&id=${encodeURIComponent(kind === 'call' ? r.call : kind === 'ticket' ? r.ref : r.id)}`); }
+  catch (e) { return say(facts(), el('div', 'cerr', el('span', '', e.message), button('link', 'Try again', () => kItem(kind, r)))); }
+  if (mine !== kafa.item) return undefined;
+  if (kind === 'note') return say(facts(), el('div', 'kfull ca', ...(r.content ? md(r.content) : kText(d.text))), r.content ? el('details', 'kmore', el('summary', '', 'Full record with earlier versions'), el('div', 'ca', ...kText(d.text))) : null);
+  if (kind === 'ticket') return say(facts(), el('h3', '', 'History'), d.events.length ? el('ul', 'kfeed', ...d.events.map(e => kEvent(e))) : el('p', 'knone', 'No history yet.'), el('h3', '', 'Everything on this ticket'), el('div', 'kfull ca', ...kText(d.text)));
+  r = { ...r, ...d.row };
+  const groups = [...KKINDS, ...new Set(d.items.map(i => i.kind).filter(k => !KKINDS.includes(k)))].map(k => [k, d.items.filter(i => i.kind === k)]).filter(([, l]) => l.length);
+  const lines = el('div', 'klines'), load = button('p-btn', 'Show the transcript', () => kLines(r.call, lines, load, -1));
+  return say(facts(), ...groups.flatMap(([k, l]) => { const n = (d.totals[k] || l.length).toLocaleString('en'), list = el('ul', 'kitems', ...l.map(i => el('li', '', el('div', 'kchips', el('b', '', i.statement), i.stance ? kChip(i.stance) : '', kCurrent(i) ? '' : kChip('superseded')), kQuote(i)))), about = l.length < d.totals[k] ? `the first ${l.length} of ${n}` : n;
+    return k === 'fact' ? [el('details', 'kmore', el('summary', '', `Facts (${about})`), list)] : [el('h3', '', kPlural(k), el('small', '', about)), list]; }),
+    groups.length ? null : el('p', 'knone', 'No requirements or decisions were noted for this call.'), el('h3', '', 'Transcript'), lines, load);
+}
+async function kLines(call, box, load, after) {
+  load.disabled = true;
+  setText(load, 'Reading…');
+  try {
+    const d = await kFetch(`api/kafa/lines?call=${encodeURIComponent(call)}&after=${after}`), last = d.rows.at(-1);
+    box.append(...d.rows.map(l => el('p', l.kind === 'screen' ? 'kscreen' : '', el('small', '', [l.start, l.kind === 'screen' ? 'On the screen' : l.speaker].filter(Boolean).join(' · ')), l.text)));
+    if (!d.rows.length && after < 0) box.append(el('p', 'knone', 'This call has no transcript.'));
+    if (d.total > d.rows.length && last) { load.disabled = false; setText(load, 'Show more'); load.onclick = () => kLines(call, box, load, last.seq); } else load.remove();
+  } catch (e) { load.disabled = false; setText(load, `${e.message} Try again`); }
+}
+
+$('kask').onclick = () => { location.hash = 'chat'; };
+$('krefresh').onclick = () => kLoad(true);
+$('ki-close').onclick = () => $('kitem').close();
+$('kitem').onclick = e => { if (e.target === $('kitem')) $('kitem').close(); };
+$('kitem').addEventListener('close', () => { kafa.item++; });
+
+/** Shows a tab. The name comes from the address: "", "report", "videos", "chat", "kafa" or "kafa/tickets" for one section, "jira" or "jira=SHOP-12" for one ticket, "tools". */
 function openPage(name) {
-  const next = /^jira(=|$)/.test(name) ? 'jira' : PAGES.includes(name) ? name : 'now', was = page;
+  const next = /^jira(=|$)/.test(name) ? 'jira' : /^kafa(\/|$)/.test(name) ? 'kafa' : PAGES.includes(name) ? name : 'now', was = page;
   page = next;
   const show = () => {
     for (const p of PAGES) { $(p).hidden = p !== next; $(`tab-${p}`).setAttribute('aria-current', p === next ? 'page' : 'false'); }
     $('repo').hidden = next !== 'now' || !(data && data.repo && data.repo.all);
     $('findbox').hidden = next !== 'now';
+    if (next === 'chat' && chat.me) cDraw();           // its answer can be here before the page is shown
   };
   // A calm change from one tab to the other. Not at the first start: there is nothing to change from, and a phone still finds its size then. And not below a ticket that opens at the same moment.
   if (document.startViewTransition && motionOk() && was && $(next).hidden && !/^jira=/.test(name)) document.startViewTransition(show).ready.catch(() => { /* the browser left the motion out: the tab shows all the same */ }); else show();
@@ -1841,17 +2194,19 @@ function openPage(name) {
   if (next === 'tools') setTimeout(() => { tools.next = 0; lookTools(); });        // a moment later: at the start of the page this runs before the lines of that tab
   if (next === 'videos') loadVideos();
   if (next === 'chat') loadChat();
+  if (next === 'kafa') kOpenTab(name.slice(5));
 }
 $('tab-now').onclick = () => { location.hash = ''; };
 $('tab-report').onclick = () => { location.hash = 'report'; };
 $('tab-videos').onclick = () => { location.hash = 'videos'; };
 $('tab-chat').onclick = () => { location.hash = 'chat'; };
+$('tab-kafa').onclick = () => { location.hash = kafa.sec === 'overview' ? 'kafa' : `kafa/${kafa.sec}`; };
 $('tab-jira').onclick = () => { location.hash = 'jira'; };
 $('tab-tools').onclick = () => { location.hash = 'tools'; };
 window.onhashchange = () => openPage(location.hash.slice(1));
 $('find').oninput = () => { ui.find = $('find').value; draw(true); };
 document.addEventListener('keydown', e => {
-  if ($('session').open || $('phone').open || $('replyset').open || $('vreport').open || $('vsend').open || $('connset').open || $('alertset').open || $('ticket').open) return;           // Escape closes them by itself
+  if ($('session').open || $('phone').open || $('kconnect').open || $('kitem').open || $('replyset').open || $('vreport').open || $('vsend').open || $('connset').open || $('alertset').open || $('ticket').open) return;           // Escape closes them by itself
   if (setup.on) { if (e.key === 'Escape' && setup.again && !setup.busy) setup.close(); return; }
   const typing = /^(?:INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   if (page === 'jira') { if (jira) jira.key(e, typing); return; }

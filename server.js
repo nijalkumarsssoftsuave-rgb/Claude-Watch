@@ -236,6 +236,17 @@ function createHandler(app, { owner = tailscaleOwner, kind: kindOf = req => (sam
         }
         return no(req, res, 404, 'Not found.');
       }
+      if (name.startsWith('/api/kafa/')) {          // the data of the Kafa Brain tab (kafa-data.js): read only, only this computer
+        if (!here) return no(req, res, 403, 'Only from this computer.');
+        if (!app.kafa) return no(req, res, 404, 'Not found.');
+        const q = key => String(query.get(key) || '');
+        try {
+          if (name === '/api/kafa/section') return sendJson(req, res, await app.kafa.section(q('name'), { fresh: q('fresh') === '1', only: q('only') }));
+          if (name === '/api/kafa/item') return sendJson(req, res, await app.kafa.item(q('kind'), q('id')));
+          if (name === '/api/kafa/lines') return sendJson(req, res, await app.kafa.lines(q('call'), q('after') || '-1'));
+        } catch (e) { return send(req, res, e.status || 502, 'application/json; charset=utf-8', JSON.stringify({ error: e.message })); }
+        return no(req, res, 404, 'Not found.');
+      }
       if (name.startsWith('/api/videos')) {         // the Videos tab: only this computer uploads, sees or downloads
         if (!here) return no(req, res, 403, 'Only from this computer.');
         if (!app.videos) return no(req, res, 404, 'Not found.');
@@ -696,6 +707,7 @@ function main() {
     // The Chat tab: your own Claude Code answers from the Kafa brain only. See chat.js. A running answer ends with Claude Watch.
     const { Chat } = require('./chat.js');
     app.chat = new Chat({ dataDir, log: console.log, model: typeof config.chatModel === 'string' ? config.chatModel : '' });
+    app.kafa = new (require('./kafa-data.js').KafaData)();
     process.on('exit', () => app.chat.stopAll());
     process.on('exit', () => app.videos.stopAll());
     // The connectors of the whole computer. It starts to look when a page asks for the first time. See connectors.js.
