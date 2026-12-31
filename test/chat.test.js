@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { tempDir, write } = require('./helpers.js');
-const { Chat, toolsFor, labelOf, READ_TOOLS, NEVER_TOOLS } = require('../chat.js');
+const { Chat, toolsFor, labelOf, rules, READ_TOOLS, NEVER_TOOLS } = require('../chat.js');
 
 const TEAM = 'team-token-0123456789abcdef0123456789';
 const KEY3 = `kb_${'A'.repeat(43)}`;
@@ -229,4 +229,24 @@ test('an answer left running when Claude Watch closed shows as not finished; a h
   assert.deepEqual(again.list(), []);
   assert.ok(fs.existsSync(file));
   assert.equal(again.get('../../etc/passwd'), null, 'only our own chat ids');
+});
+
+test('ask anything: team and ask_data are read tools for everyone, shown in plain words, and the rules say to count with them', () => {
+  for (const me of [null, { handle: 'User-3', role: 'developer' }, { handle: 'User-0', role: 'admin' }]) {
+    const t = toolsFor(me);
+    assert.ok(t.allowed.includes('mcp__kafa-brain__ask_data') && t.allowed.includes('mcp__kafa-brain__team'), JSON.stringify(me));
+  }
+  assert.deepEqual(labelOf('mcp__kafa-brain__team', {}), { label: 'Looked at who works on what', write: false });
+  const l = labelOf('mcp__kafa-brain__ask_data', { view: 'tickets', where: [{ column: 'status', op: '=', value: 'done' }, { column: 'assignee', value: 'User-1' }, { column: 'done_at', op: 'since_days', value: 7 }], group_by: ['assignee'] });
+  assert.equal(l.write, false);
+  assert.equal(l.label, 'Looked up tickets: status = done, assignee = User-1, done_at in the last 7 days (count per assignee)');
+  assert.equal(labelOf('mcp__kafa-brain__ask_data', { view: 'people' }).label, 'Looked up people');
+  assert.equal(labelOf('mcp__kafa-brain__ask_data', { view: 'tickets', count: true, where: [{ column: 'assignee', op: 'is_null' }] }).label, 'Looked up tickets: assignee is empty (count)');
+  assert.ok(labelOf('mcp__kafa-brain__ask_data', { view: 'call_lines', where: [{ column: 'text', op: 'contains', value: 'x'.repeat(500) }] }).label.length < 200, 'a long value is cut');
+  for (const me of [null, { handle: 'User-1', role: 'developer' }]) {
+    const r = rules(me);
+    assert.match(r, /\bteam\b/);
+    assert.match(r, /ask_data/);
+    assert.match(r, /never guess a number/i);
+  }
 });

@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { createHandler, HOST, PORT } = require('../server.js');
-const { Videos, jsonIn, lookPrompt, combinePrompt, speakerize, align } = require('../video.js');
+const { Videos, jsonIn, lookPrompt, combinePrompt, speakerize, align, reportPlan, earlierTopics, finishPrompt, mergeParts } = require('../video.js');
 const { tempDir, write } = require('./helpers.js');
 
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(200, 7)]);
@@ -334,4 +334,370 @@ test('a voice the report could not name gets the name the screen showed as speak
   assert.equal(data.transcript[0].speaker_name, 'Dana Cruz');
   const form = JSON.parse((await ask(`/api/videos/review?id=${id}`)).body);
   assert.equal(form.review.voices[0].name, 'Dana Cruz');
+});
+
+// ---------------------------------------------------------------- Google Drive links (2026-12-31)
+
+const DRIVE_LINK = 'https://drive.google.com/file/d/1gxj1f5mmiYI4k5m6hifudVtYOAiMhsyf/view?usp=sharing';
+
+/** A pretend Drive download: writes MP4 bytes after `from`, or fails as asked. Every call is kept in `calls`. */
+function pretendDrive(calls, { fail = null, wait = null } = {}) {
+  return async (id, file, opts) => {
+    calls.push({ id, from: opts.from });
+    opts.onStart({ name: 'HR call / Teams.mp4', total: MP4.length });
+    if (wait) await wait(opts.signal);
+    if (fail) { const e = new Error(fail.message); e.resumable = !!fail.resumable; if (fail.keep) fs.writeFileSync(file, MP4.subarray(0, fail.keep)); throw e; }
+    if (opts.from) fs.appendFileSync(file, MP4.subarray(opts.from)); else fs.writeFileSync(file, MP4);
+    opts.onProgress(MP4.length, MP4.length);
+    return { name: 'HR call / Teams.mp4', size: MP4.length };
+  };
+}
+
+test('a Google Drive link is downloaded by Claude Watch itself and then goes through every step like an upload', async t => {
+  const calls = [];
+  const v = pretend(tempDir(), [JSON.stringify([]), JSON.stringify({ title: 'HR call' })]);
+  v.drive = pretendDrive(calls);
+  const ask = await serve(t, { videos: v });
+  const r = await ask('/api/videos/drive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ link: DRIVE_LINK }) });
+  assert.equal(r.status, 200, r.body);
+  const { id } = JSON.parse(r.body);
+  await until(() => v.list()[0].state === 'done', 'the Drive video to be done');
+  assert.deepEqual(calls, [{ id: '1gxj1f5mmiYI4k5m6hifudVtYOAiMhsyf', from: 0 }]);
+  const job = v.list()[0];
+  assert.equal(job.id, id);
+  assert.equal(job.name, 'Teams.mp4', 'the name from Google, without any folder part');
+  assert.equal(job.size, MP4.length);
+  assert.equal(job.title, 'HR call');
+  assert.deepEqual(fs.readFileSync(path.join(job.folder, 'source.mp4')), MP4);
+});
+
+test('a link that is not a Drive video is refused in plain words, and only this computer and our own page may send one', async t => {
+  const v = pretend(tempDir(), []);
+  v.drive = pretendDrive([]);
+  const ask = await serve(t, { videos: v });
+  const json = { 'Content-Type': 'application/json' };
+  let r = await ask('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: 'https://example.com/video.mp4' }) });
+  assert.equal(r.status, 400);
+  assert.match(r.body, /not a Google Drive link/);
+  r = await ask('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: 'https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz' }) });
+  assert.match(r.body, /folder/);
+  assert.equal((await ask('/api/videos/drive', { method: 'POST', headers: { ...json, 'Sec-Fetch-Site': 'cross-site' }, body: JSON.stringify({ link: DRIVE_LINK }) })).status, 403);
+  assert.equal((await ask('/api/videos/drive', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: DRIVE_LINK })).status, 400, 'a plain form cannot send one');
+  for (const kind of ['remote', 'phone']) {
+    const away = await serve(t, { videos: v }, kind);
+    assert.equal((await away('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: DRIVE_LINK }) })).status, 405);
+  }
+  assert.equal(v.list().length, 0);
+});
+
+test('when Google does not give the video, the row says why; a broken download goes on from where it stopped with Try again', async t => {
+  const calls = [];
+  const v = pretend(tempDir(), [JSON.stringify([]), JSON.stringify({ title: 'Again' })]);
+  v.drive = pretendDrive(calls, { fail: { message: 'Google did not give this video. In Drive: … "Anyone with the link" …' } });
+  const ask = await serve(t, { videos: v });
+  const json = { 'Content-Type': 'application/json' };
+  await ask('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: DRIVE_LINK }) });
+  await until(() => v.list()[0].state === 'error', 'the refusal');
+  assert.match(v.list()[0].message, /Anyone with the link/);
+  assert.equal(v.list()[0].resumable, false);
+
+  v.drive = pretendDrive(calls, { fail: { message: 'The download from Google Drive stopped before the end.', resumable: true, keep: 100 } });
+  const second = JSON.parse((await ask('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: DRIVE_LINK }) })).body).id;
+  await until(() => v.list().find(j => j.id === second).state === 'error', 'the broken download');
+  assert.equal(v.list().find(j => j.id === second).resumable, true);
+
+  v.drive = pretendDrive(calls);
+  const r = await ask('/api/videos/retry', { method: 'POST', headers: json, body: JSON.stringify({ id: second }) });
+  assert.equal(r.status, 200, r.body);
+  await until(() => v.list().find(j => j.id === second).state === 'done', 'the download to go on and the job to finish');
+  assert.equal(calls.at(-1).from, 100, 'it asked only for the rest');
+  assert.deepEqual(fs.readFileSync(path.join(v.list().find(j => j.id === second).folder, 'source.mp4')), MP4);
+  assert.equal((await ask('/api/videos/retry', { method: 'POST', headers: json, body: JSON.stringify({ id: second }) })).status, 404, 'a finished video is not downloaded again');
+});
+
+test('a download cut by closing Claude Watch goes on by itself after the restart, and ✕ stops a download', async t => {
+  const dir = tempDir();
+  write(path.join(dir, 'videos', 'half', 'job.json'), JSON.stringify({ id: 'half', name: 'call.mp4', size: MP4.length, added: 1, state: 'downloading', step: 'upload', drive: '1gxj1f5mmiYI4k5m6hifudVtYOAiMhsyf' }));
+  write(path.join(dir, 'videos', 'half', 'source.mp4'), MP4.subarray(0, 50));
+  const calls = [];
+  const v = new Videos({ dataDir: dir, uv: 'not-used', drive: pretendDrive(calls), ask: async () => ({ text: '[]', cost: 0 }) });
+  v.prepare = async () => { throw new Error('stop here'); };
+  await until(() => calls.length === 1, 'the download to go on');
+  assert.equal(calls[0].from, 50);
+
+  let stopped = false;
+  const v2 = pretend(tempDir(), []);
+  v2.drive = pretendDrive([], { wait: signal => new Promise((_, reject) => signal.addEventListener('abort', () => { stopped = true; reject(new Error('Stopped.')); })) });
+  const ask = await serve(t, { videos: v2 });
+  const json = { 'Content-Type': 'application/json' };
+  const { id } = JSON.parse((await ask('/api/videos/drive', { method: 'POST', headers: json, body: JSON.stringify({ link: DRIVE_LINK }) })).body);
+  await until(() => v2.list()[0] && v2.list()[0].state === 'downloading' && v2.list()[0].name === 'Teams.mp4', 'the download to start');
+  assert.equal((await ask('/api/videos/hide', { method: 'POST', headers: json, body: JSON.stringify({ id }) })).status, 200);
+  await until(() => stopped, 'the download to stop');
+  assert.equal(v2.list().length, 0);
+});
+
+// ---------------------------------------------------------------- the report in parts, for long videos (2026-12-31)
+
+/** A long call: one spoken line every 10 s and one picture every 30 s, with a lot of screen text when `text` is long. */
+function longCall(seconds, text = 'a table') {
+  const transcript = [], frames = [];
+  for (let t = 0; t < seconds; t += 10) transcript.push({ start: t + 1, end: t + 6, speaker: t % 20 ? 'SPEAKER_01' : 'SPEAKER_00', text: `Line at ${t} seconds.` });
+  for (let t = 0; t < seconds; t += 30) frames.push({ file: `frames/t${String(t).padStart(6, '0')}.jpg`, t });
+  const moments = align(frames, transcript, seconds).map(m => ({ ...m, screen_text: text, visual: 'a shared screen' }));
+  return { meta: { duration: seconds, language: 'en' }, transcript, moments };
+}
+
+test('a short video is still reported in one go; a long one in parts of 10 minutes that cover every line once', () => {
+  const short = longCall(600);
+  const one = reportPlan(short.meta, short.transcript, short.moments, 'short.mp4', ['SPEAKER_00', 'SPEAKER_01'], {});
+  assert.equal(one.length, 1);
+  assert.equal(one[0].transcript.length, short.transcript.length);
+
+  const long = longCall(3600);
+  const parts = reportPlan(long.meta, long.transcript, long.moments, 'long.mp4', ['SPEAKER_00', 'SPEAKER_01'], {});
+  assert.equal(parts.length, 6);
+  assert.deepEqual(parts.map(p => [p.from, p.to]), [[0, 600], [600, 1200], [1200, 1800], [1800, 2400], [2400, 3000], [3000, 3600]]);
+  assert.equal(parts.reduce((n, p) => n + p.transcript.length, 0), long.transcript.length, 'every line in exactly one part');
+  assert.equal(parts.reduce((n, p) => n + p.moments.length, 0), long.moments.length, 'every picture in exactly one part');
+  assert.deepEqual(parts[0].leadIn, []);
+  assert.ok(parts[1].leadIn.length > 0 && parts[1].leadIn.every(s => s.start >= 540 && s.start < 600), 'the minute before, as context');
+});
+
+test('a part with so many pictures that its prompt is too big is cut in half again, and so is a short video that is too big', () => {
+  const busy = longCall(1200, 'x'.repeat(4000));
+  const parts = reportPlan(busy.meta, busy.transcript, busy.moments, 'busy.mp4', [], {}, { maxChars: 60_000 });
+  assert.ok(parts.length > 2, `cut more than in 10 minutes: ${parts.length}`);
+  for (const p of parts) assert.ok(p.prompt.length <= 60_000 || p.to - p.from <= 60, `${p.from}-${p.to}: ${p.prompt.length}`);
+  assert.equal(parts.reduce((n, p) => n + p.moments.length, 0), busy.moments.length);
+  const shortBusy = longCall(300, 'x'.repeat(4000));
+  assert.ok(reportPlan(shortBusy.meta, shortBusy.transcript, shortBusy.moments, 'b.mp4', [], {}, { maxChars: 20_000 }).length > 1);
+});
+
+test('the prompt of a part says which part it is, gives only its own lines, the minute before as context and the topics found before', () => {
+  const long = longCall(3600);
+  const parts = reportPlan(long.meta, long.transcript, long.moments, 'long.mp4', ['SPEAKER_00', 'SPEAKER_01'], {});
+  const earlier = earlierTopics([{ from: 0, to: 600, analysis: { requirements: [
+    { t: 100, topic: 'pro-plan-storage', requirement: 'Pro plan has 500 GB' }, { t: 300, topic: 'pro-plan-storage', requirement: 'Pro plan has 800 GB' }],
+    facts: [{ t: 200, topic: 'export-format', fact: 'CSV only' }] } }]);
+  assert.match(earlier, /pro-plan-storage/);
+  assert.match(earlier, /800 GB/);
+  assert.doesNotMatch(earlier, /500 GB/, 'only the last value of a topic');
+  const p = combinePrompt(long.meta, parts[1].transcript, parts[1].moments, 'long.mp4', ['SPEAKER_00', 'SPEAKER_01'], {}, { part: { k: 2, n: 6, from: 600, to: 1200 }, leadIn: parts[1].leadIn, earlier });
+  assert.match(p, /PART 2 OF 6/);
+  assert.match(p, /10:00 to 20:00/);
+  assert.match(p, /Line at 600 seconds/);
+  assert.doesNotMatch(p, /Line at 1200 seconds/);
+  assert.match(p, /LEAD-IN[\s\S]*Line at 590 seconds/);
+  assert.match(p, /pro-plan-storage/);
+  assert.match(p, /seconds from the start of the whole recording/);
+});
+
+test('the parts are joined by code: everything kept in time order, nothing from a lead-in twice, and a later value replaces an earlier one as a change', () => {
+  const parts = [
+    { from: 0, to: 600, analysis: { title: 'part one', speakers: [{ label: 'SPEAKER_00', name: 'Dana' }],
+      requirements: [{ t: 100, topic: 'pro-plan-storage', requirement: 'Pro plan has 500 GB', said_by: 'SPEAKER_00', quote: '500 GB' },
+        { t: 200, topic: 'export-format', requirement: 'Export as CSV', quote: 'CSV' }],
+      facts: [{ t: 50, topic: 'price', fact: '$10 a month', quote: '$10' }],
+      people: [{ name: 'Dana', role_or_context: 'client' }], only_said: ['the price'], unclear: [] } },
+    { from: 600, to: 1200, analysis: { title: 'part two', speakers: [{ label: 'SPEAKER_00', name: 'Dana' }],
+      requirements: [{ t: 590, topic: 'export-format', requirement: 'Export as CSV', quote: 'CSV' },
+        { t: 900, topic: 'pro-plan-storage', requirement: 'Pro plan has 1 TB', said_by: 'SPEAKER_00', quote: 'make it 1 TB' }],
+      decisions: [{ t: 700, topic: 'launch-date', decision: 'Launch on 14 Feb', quote: '14 Feb' }],
+      people: [{ name: 'dana', role_or_context: 'client' }, { name: 'Ryan', role_or_context: 'developer' }], only_said: ['the price', 'the date'] } },
+  ];
+  const fin = { title: 'Weekly call', summary: 'All of it.', kind: 'client call', call_date: '2026-12-29',
+    speakers: [{ label: 'SPEAKER_00', name: 'Dana', side: 'client', evidence: 'introduced herself' }],
+    replaced: [{ id: '1.requirements.1', by: '2.requirements.2', why: 'changed to 1 TB' }, { id: '2.requirements.2', by: '1.requirements.1', why: 'never backwards' }] };
+  const a = mergeParts(parts, fin);
+  assert.equal(a.title, 'Weekly call');
+  assert.equal(a.call_date, '2026-12-29');
+  assert.deepEqual(a.speakers, fin.speakers);
+  assert.deepEqual(a.requirements.map(r => r.requirement), ['Export as CSV', 'Pro plan has 1 TB'], 'the 500 GB is replaced, the lead-in copy dropped');
+  assert.equal(a.changes.length, 1);
+  assert.deepEqual([a.changes[0].before, a.changes[0].after, a.changes[0].t, a.changes[0].quote], ['Pro plan has 500 GB', 'Pro plan has 1 TB', 900, 'make it 1 TB']);
+  assert.deepEqual(a.facts.map(f => f.fact), ['$10 a month']);
+  assert.deepEqual(a.decisions.map(d => d.decision), ['Launch on 14 Feb']);
+  assert.deepEqual(a.people.map(p => p.name), ['Dana', 'Ryan']);
+  assert.deepEqual(a.only_said, ['the price', 'the date']);
+  assert.equal(a.report_parts, 2);
+
+  const p = finishPrompt({ duration: 1200, language: 'en' }, 'call.mp4', parts, ['SPEAKER_00'], {});
+  assert.match(p, /1\.requirements\.1[^\n]*pro-plan-storage[^\n]*500 GB/);
+  assert.match(p, /2\.requirements\.2[^\n]*1 TB/);
+  assert.doesNotMatch(p, /launch-date/, 'only topics found in more than one part are listed to compare');
+});
+
+test('a long video goes through the report in parts, keeps each finished part, and after a failure only the rest is asked again', async t => {
+  const dir = tempDir();
+  const long = longCall(1500);
+  const asked = [];
+  const part = k => JSON.stringify({ title: `part ${k}`, summary: `part ${k}`, speakers: [{ label: 'SPEAKER_00', name: 'Dana' }],
+    requirements: [{ t: (k - 1) * 600 + 100, topic: `topic-${k}`, requirement: `Requirement ${k}`, said_by: 'SPEAKER_00', quote: `Line at ${(k - 1) * 600 + 90} seconds.` }] });
+  const finish = JSON.stringify({ title: 'Long call', summary: 'The whole call.', kind: 'client call', call_date: null, speakers: [{ label: 'SPEAKER_00', name: 'Dana', side: 'client', evidence: 'said so' }], replaced: [] });
+  const answers = [JSON.stringify([]), JSON.stringify([]), JSON.stringify([]), JSON.stringify([]), part(1), part(2), 'not json at all', part(3), finish];
+  const v = new Videos({ dataDir: dir, uv: 'not-used', ask: async prompt => { asked.push(prompt); return { text: answers.shift(), cost: 0.01 }; } });
+  v.prepare = async (job, d) => {
+    write(path.join(d, 'manifest.json'), JSON.stringify({ duration: 1500, width: 1280, height: 720, fps: 30, language: 'en', model: 'tiny', frames: long.moments.map(m => ({ file: m.file, t: m.t })) }));
+    write(path.join(d, 'transcript.json'), JSON.stringify({ segments: long.transcript.map(({ speaker, ...s }) => s) }));
+    write(path.join(d, 'speakers.json'), JSON.stringify({ engine: 'test', turns: long.transcript.map(s => ({ start: s.start - 0.5, end: s.end + 0.5, speaker: s.speaker })) }));
+  };
+  const ask = await serve(t, { videos: v });
+  await ask('/api/videos/upload?name=long.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => v.list()[0] && v.list()[0].state === 'error', 'the third part to fail');
+  assert.match(v.list()[0].message, /JSON/);
+  const partPrompts = asked.filter(p => /PART \d OF 3/.test(p));
+  assert.equal(partPrompts.length, 3);
+  assert.match(partPrompts[1], /topic-1/, 'part 2 knows the topics of part 1');
+
+  const id = v.list()[0].id;
+  const job = v.jobs.get(id);
+  v.set(job, { state: 'queued' });                          // what a restart does with a stopped job
+  v.next();
+  await until(() => v.list()[0].state === 'done', 'the job to finish after the failure');
+  assert.equal(asked.filter(p => /PART 1 OF 3/.test(p)).length, 1, 'a finished part is never asked again');
+  assert.equal(asked.filter(p => /PART 3 OF 3/.test(p)).length, 2);
+  const a = JSON.parse(fs.readFileSync(path.join(dir, 'videos', id, 'analysis.json'), 'utf8'));
+  assert.equal(a.title, 'Long call');
+  assert.deepEqual(a.requirements.map(r => r.requirement), ['Requirement 1', 'Requirement 2', 'Requirement 3']);
+  assert.equal(a.made_by.report_parts, 3);
+  assert.equal(a.transcript.length, long.transcript.length);
+  assert.match(fs.readFileSync(path.join(dir, 'videos', id, 'analysis.md'), 'utf8'), /in 3 parts/);
+});
+
+test('pictures are taken at up to 10 a second unless videoFps says otherwise (the user\'s choice, 2026-12-31)', () => {
+  const v = new Videos({ dataDir: tempDir(), uv: 'not-used' });
+  assert.equal(v.fps, 10);
+  assert.equal(new Videos({ dataDir: tempDir(), uv: 'not-used', fps: 30 }).fps, 30);
+  const tools = fs.readFileSync(path.join(__dirname, '..', 'video-tools.py'), 'utf8');
+  assert.ok(!/default=30\.0/.test(tools) && /--fps", type=float, default=10\.0/.test(tools), 'video-tools.py has the same default');
+  assert.match(fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8'), /Number\(config\.videoFps\) : 10\b/);
+});
+
+/** A made-up call with `n` pictures (so n / 16 groups of pictures) and one line, for the picture-reading checks. */
+function pictureCall(dir, n) {
+  return async (job, d) => {
+    write(path.join(d, 'manifest.json'), JSON.stringify({ duration: n, width: 1280, height: 720, fps: 10, language: 'en', model: 'tiny',
+      frames: Array.from({ length: n }, (_, i) => ({ file: `frames/t${String(i).padStart(6, '0')}.jpg`, t: i })) }));
+    write(path.join(d, 'transcript.json'), JSON.stringify({ segments: [{ start: 1, end: 3, text: 'Hello.' }] }));
+  };
+}
+const groupOf = prompt => (/frames\/t(\d{6})\.jpg/.exec(prompt) || [])[1];
+const notesFor = prompt => JSON.stringify([...prompt.matchAll(/frames\/t(\d{6})\.jpg/g)].map(m => ({ file: `frames/t${m[1]}.jpg`, visual: `picture ${Number(m[1])}` })));
+
+test('Sonnet reads the pictures and the report keeps the account\'s own model, unless the config says otherwise (the user\'s choice, 2026-12-31)', async t => {
+  const dir = tempDir(), asked = [];
+  const v = pretend(dir, [JSON.stringify([]), JSON.stringify({ title: 'Models' })], asked);
+  const ask = await serve(t, { videos: v });
+  await ask('/api/videos/upload?name=m.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => v.list()[0] && v.list()[0].state === 'done', 'the job to finish');
+  assert.deepEqual(asked.map(a => a.opts.model), ['claude-sonnet-5-6', ''], 'pictures on Sonnet, the report on the default model');
+  const a = JSON.parse(fs.readFileSync(path.join(dir, 'videos', v.list()[0].id, 'analysis.json'), 'utf8'));
+  assert.equal(a.made_by.picture_model, 'claude-sonnet-5-6');
+  assert.equal(a.made_by.report_model, 'default');
+  const other = new Videos({ dataDir: tempDir(), uv: 'not-used', model: 'claude-haiku-5-5', reportModel: 'claude-sonnet-5-6' });
+  assert.deepEqual([other.model, other.reportModel], ['claude-haiku-5-5', 'claude-sonnet-5-6']);
+  const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  assert.match(server, /config\.reportModel/);
+  assert.match(server, /config\.videoParallel/);
+});
+
+test('5 groups of pictures are read at the same time, the notes stay in picture order, and a restart asks only the missing groups', async t => {
+  const dir = tempDir(), asked = [];
+  let inFlight = 0, most = 0;
+  const v = new Videos({ dataDir: dir, uv: 'not-used', ask: async prompt => {
+    asked.push(prompt);
+    if (/You are reading pictures/.test(prompt) && groupOf(prompt)) {
+      inFlight++; most = Math.max(most, inFlight);
+      const g = Number(groupOf(prompt)) / 16;
+      await sleep(10 + (g % 3) * 15);                         // later groups can finish first
+      inFlight--;
+      if (g === 9 && asked.filter(p => groupOf(p) === groupOf(prompt)).length === 1) throw new Error('Claude Code stopped (1): something broke');
+      return { text: notesFor(prompt), cost: 0.01 };
+    }
+    return { text: JSON.stringify({ title: 'Twelve groups' }), cost: 0.01 };
+  } });
+  assert.equal(v.parallel, 5);
+  v.prepare = pictureCall(dir, 12 * 16);
+  const ask = await serve(t, { videos: v });
+  await ask('/api/videos/upload?name=p.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => v.list()[0] && v.list()[0].state === 'error', 'group 9 to fail');
+  assert.equal(most, 5, 'never more than 5 at a time, and 5 when there is enough to do');
+  assert.match(v.list()[0].message, /something broke/);
+  const id = v.list()[0].id;
+  const saved = fs.readdirSync(path.join(dir, 'videos', id, 'look'));
+  assert.ok(!saved.includes('group-0009.json') && saved.length >= 9, 'the groups that finished are kept');
+
+  const before = asked.length;
+  v.set(v.jobs.get(id), { state: 'queued' });
+  v.next();
+  await until(() => v.list()[0].state === 'done', 'the job to finish after the failure');
+  const again = asked.slice(before).filter(groupOf).filter(p => /You are reading pictures/.test(p));
+  assert.equal(again.length, 12 - saved.length, 'only the missing groups are asked again');
+  const a = JSON.parse(fs.readFileSync(path.join(dir, 'videos', id, 'analysis.json'), 'utf8'));
+  assert.deepEqual(a.frames.map(f => f.visual), Array.from({ length: 12 * 16 }, (_, i) => `picture ${i}`), 'every picture in order, with its own notes');
+  assert.match(fs.readFileSync(path.join(dir, 'videos', id, 'job.json'), 'utf8'), /"step": "done"/);
+});
+
+test('a rate limit makes it read fewer groups at a time and try again; a plan limit stops the job with Claude\'s words', async t => {
+  const dir = tempDir(), widths = [];
+  let inFlight = 0, limited = 0;
+  const v = new Videos({ dataDir: dir, uv: 'not-used', backoff: 5, ask: async prompt => {
+    if (!groupOf(prompt) || !/You are reading pictures/.test(prompt)) return { text: JSON.stringify({ title: 'Limits' }), cost: 0 };
+    inFlight++; widths.push(inFlight);
+    await sleep(10);
+    inFlight--;
+    if (limited < 2) { limited++; throw new Error('Claude: API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}'); }
+    return { text: notesFor(prompt), cost: 0 };
+  } });
+  v.prepare = pictureCall(dir, 10 * 16);
+  const ask = await serve(t, { videos: v });
+  await ask('/api/videos/upload?name=r.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => v.list()[0] && v.list()[0].state === 'done', 'the job to finish after the rate limit');
+  assert.equal(Math.max(...widths.slice(-4)), 1, 'after two rate limits it reads one group at a time');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'videos', v.list()[0].id, 'analysis.json'), 'utf8')).frames.length, 160);
+
+  const dir2 = tempDir();
+  let calls = 0;
+  const w = new Videos({ dataDir: dir2, uv: 'not-used', backoff: 5, ask: async () => { calls++; throw new Error('Claude: You\'ve hit your limit · resets 3pm (Asia/Kolkata)'); } });
+  w.prepare = pictureCall(dir2, 3 * 16);
+  const ask2 = await serve(t, { videos: w });
+  await ask2('/api/videos/upload?name=q.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => w.list()[0] && w.list()[0].state === 'error', 'the plan limit to stop the job');
+  assert.match(w.list()[0].message, /resets 3pm/);
+  assert.ok(calls <= 3, 'a plan limit is not tried again and again');
+});
+
+test('✕ stops every group being read at the same time, and closing Claude Watch does too', async t => {
+  const dir = tempDir(), children = [];
+  const v = new Videos({ dataDir: dir, uv: 'not-used', ask: (prompt, opts) => new Promise((resolve, reject) => {
+    const child = new (require('node:events'))();
+    child.kill = () => { child.killed = true; reject(new Error('Claude Code stopped (null): killed')); child.emit('close'); };
+    children.push(child);
+    opts.onSpawn(child);
+  }) });
+  v.prepare = pictureCall(dir, 8 * 16);
+  const ask = await serve(t, { videos: v });
+  await ask('/api/videos/upload?name=x.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => children.length === 5, '5 groups to start');
+  v.hide([...v.jobs.keys()][0]);
+  assert.ok(children.every(c => c.killed), 'all 5 are stopped');
+  await until(() => !v.busy, 'the job to end');
+  assert.equal(children.length, 5, 'nothing new starts after ✕');
+
+  const dir2 = tempDir(), kids = [];
+  const w = new Videos({ dataDir: dir2, uv: 'not-used', ask: (prompt, opts) => new Promise(() => { const c = { kill: () => { c.killed = true; } }; kids.push(c); opts.onSpawn(c); }) });
+  w.prepare = pictureCall(dir2, 8 * 16);
+  const ask2 = await serve(t, { videos: w });
+  await ask2('/api/videos/upload?name=y.mp4', { method: 'POST', headers: { 'Content-Type': 'video/mp4' }, body: MP4 });
+  await until(() => kids.length === 5, '5 groups to start');
+  w.stopAll();
+  assert.ok(kids.every(c => c.killed));
+  assert.match(fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8'), /app\.videos\.stopAll\(\)/);
+});
+
+test('the picture rule passes its own checks (uv run video-tools.py selftest)', { skip: !require('../video.js').findUv() && 'uv is not installed' }, () => {
+  const r = require('node:child_process').spawnSync(require('../video.js').findUv(), ['run', '--quiet', '--script', path.join(__dirname, '..', 'video-tools.py'), 'selftest'], { encoding: 'utf8', timeout: 300_000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /"selftest": "ok"/);
 });

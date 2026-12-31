@@ -28,6 +28,11 @@ const WIN = process.platform === 'win32';
 const TOOLS = path.join(__dirname, 'video-tools.py');
 const STEPS = ['upload', 'prepare', 'look', 'combine'];
 const BATCH = 16;                                  // pictures Claude looks at in one go
+// Reading the pictures (the user's choice, 2026-12-31): Sonnet, 5 groups at the same time. The report stays on the account's own model.
+const LOOK_MODEL = 'claude-sonnet-5-6', PARALLEL = 5;
+// A plan limit stops the job (Claude says when it resets); a rate limit or an overloaded server makes it read fewer groups at a time.
+const PLAN_LIMIT = /usage limit|hit your limit|limit reached|resets? (at )?\d/i;
+const RATE_LIMIT = /\b429\b|rate.?limit|overloaded|\b529\b|too many requests/i;
 const MAX_SIZE = 20 * 1024 ** 3;                   // 20 GB
 
 /* None of your settings, plugins, hooks or MCP servers; only the Read tool, inside the job folder. Keep all logs (see ask-claude.js). */
@@ -264,7 +269,7 @@ Answer with JSON only, no other words: an array with one object per picture, in 
 [{"file": "frames/...", "t": <seconds>, "screen_text": "...", "visual": "...", "change": "...", "link": "...", "speaking": "..."}]`;
 }
 
-function combinePrompt(meta, transcript, moments, name, labels = labelsOf(transcript), onScreen = {}) {
+function combinePrompt(meta, transcript, moments, name, labels = labelsOf(transcript), onScreen = {}, { part = null, leadIn = [], earlier = '' } = {}) {
   const shown = Object.entries(onScreen || {}).map(([label, x]) => `- ${label}: the screen showed "${x.name}" as speaking during ${Math.round(x.share * 100)}% of the ${x.seconds.toFixed(1)} s this voice talked while a name was shown${
     (x.others || []).length ? ` (also ${x.others.map(o => `"${o.name}" ${o.seconds.toFixed(1)} s`).join(', ')})` : ''}`).join('\n');
   const screens = moments.map(m => [
@@ -274,11 +279,28 @@ function combinePrompt(meta, transcript, moments, name, labels = labelsOf(transc
     `SHOWN: ${m.visual || ''}`, `NEW: ${m.change || ''}`, `HOW THE SPEECH REFERS TO IT: ${m.link || ''}`,
   ].join('\n')).join('\n\n');
   const said = transcript.map(s => `[${stamp(s.start)}] ${who(s.speaker)}: ${s.text}`).join('\n');
+  // A long recording is done in parts (reportPlan()): each part says which one it is, gets the minute before as context and the topics found before.
+  const partNote = part ? `
+
+THIS IS PART ${part.k} OF ${part.n}: it covers ${stamp(part.from)} to ${stamp(part.to)} of the recording. The recording is too long for one go, so
+each part is done on its own and the parts are joined afterwards. So:
+- List only what is said or shown from ${stamp(part.from)} to ${stamp(part.to)}. "t" is always in seconds from the start of the whole recording.
+- "title", "summary" and "topics" are about this part only.
+- LEAD-IN below is the end of the part before, only so you understand the first lines: list nothing from it.
+- TOPICS FROM EARLIER PARTS below: when this part talks about one of them, use exactly the same topic name; when it gives a new value
+  for it, put the earlier and the new value in "changes".` : '';
+  const partContext = part ? `
+
+LEAD-IN (the end of the part before, only for context: list nothing from it):
+${leadIn.map(s => `[${stamp(s.start)}] ${who(s.speaker)}: ${s.text}`).join('\n') || '(none: this is the start of the recording)'}
+
+TOPICS FROM EARLIER PARTS (the last value each one had):
+${earlier || '(none yet)'}` : '';
   return `You are building the complete record of a recording named "${name}" (${stamp(meta.duration)} long, language ${meta.language || 'unknown'}).
 It is usually a call with a client. It will be stored in the team's knowledge base, and developers will build software from it, so it must
 match the recording exactly: names, numbers, amounts, dates, times, limits, IDs, requirements, decisions, tasks and who owns them, problems,
 questions and their answers. Facts can come from what is SAID, from what is SHOWN, or both. Keep every one. Never invent anything: if
-something is unclear, say so. ${BOUNDARY}
+something is unclear, say so. ${BOUNDARY}${partNote}
 
 Rules:
 - Speakers: the voices are labelled ${labels.length ? labels.join(', ') : '(none: speaker detection found nobody)'}. Give each label a real name
@@ -305,9 +327,9 @@ THE RECORDING, SCREEN BY SCREEN (each screen with exactly what was said while it
 ${screens || '(no pictures)'}
 
 THE SCREEN'S SPEAKING INDICATOR (measured by time from the "shown as speaking" names above, not guessed):
-${shown || '(the screen never showed who was speaking)'}
+${shown || '(the screen never showed who was speaking)'}${partContext}
 
-THE WHOLE TRANSCRIPT, WITH SPEAKERS:
+${part ? 'THE TRANSCRIPT OF THIS PART, WITH SPEAKERS:' : 'THE WHOLE TRANSCRIPT, WITH SPEAKERS:'}
 ${said || '(the recording has no speech)'}
 
 Answer with JSON only, no other words, in exactly this shape:
@@ -332,6 +354,156 @@ Answer with JSON only, no other words, in exactly this shape:
 }`;
 }
 
+// ---------------------------------------------------------------- the report in parts, for long recordings (2026-12-31)
+// One call with every picture's notes and the whole transcript is too big for a recording of an hour, and its answer would be cut off.
+// So a long one is done in parts of 10 minutes (smaller when a part has very many pictures), one Claude call each, every part saved
+// when done. Code joins the lists; one small last call gives the title, summary, speakers and which earlier items a later one replaced.
+
+const PART_SECONDS = 600, ONE_GO_SECONDS = 900, MAX_PROMPT = 150_000, LEAD_IN = 60, EARLIER_MAX = 15_000;
+const ITEM_KINDS = { requirements: 'requirement', decisions: 'decision', action_items: 'task', facts: 'fact' };
+
+/** The parts of the report: [{ from, to, transcript, moments, leadIn, prompt }]. One part for a short recording. */
+function reportPlan(meta, transcript, moments, name, labels, onScreen, { maxChars = MAX_PROMPT, partSeconds = PART_SECONDS, oneGoSeconds = ONE_GO_SECONDS } = {}) {
+  const duration = Number(meta.duration) || 0;
+  const whole = combinePrompt(meta, transcript, moments, name, labels, onScreen);
+  if (duration <= oneGoSeconds && whole.length <= maxChars) return [{ from: 0, to: duration, transcript, moments, leadIn: [], prompt: whole }];
+  const end = Math.max(duration, ...transcript.map(x => x.start || 0), ...moments.map(m => m.from ?? m.t ?? 0));
+  const make = (from, to) => {
+    const inside = x => (from === 0 || x >= from) && (to >= end || x < to);
+    const tr = transcript.filter(x => inside(x.start || 0)), mo = moments.filter(m => inside(m.from ?? m.t ?? 0));
+    const leadIn = transcript.filter(x => x.start >= from - LEAD_IN && x.start < from);
+    const prompt = combinePrompt(meta, tr, mo, name, labels, onScreen, { part: { k: 0, n: 0, from, to }, leadIn });
+    if (prompt.length > maxChars && to - from > 60) {
+      const mid = Math.round((from + to) / 2);
+      return [...make(from, mid), ...make(mid, to)];
+    }
+    return [{ from, to, transcript: tr, moments: mo, leadIn, prompt }];
+  };
+  const parts = [];
+  for (let from = 0; from < end; from += partSeconds) parts.push(...make(from, Math.min(from + partSeconds, end)));
+  return parts;
+}
+
+const itemText = (kind, it) => String((it && it[ITEM_KINDS[kind]]) || '');
+const atOf = it => (Number.isFinite(it && it.t) ? it.t : null);
+/** Is an item of a part inside its own time (with 2 s to spare)? Items from the lead-in are not. */
+const ownTime = (part, it) => atOf(it) === null || (it.t >= part.from - 2 && it.t <= part.to + 2);
+
+/** Every requirement, decision, action item and fact of the parts with an id "<part>.<kind>.<n>", without lead-in items. */
+function partItems(parts) {
+  const out = [];
+  parts.forEach((p, k) => {
+    for (const kind of Object.keys(ITEM_KINDS)) {
+      (Array.isArray(p.analysis && p.analysis[kind]) ? p.analysis[kind] : []).forEach((it, i) => {
+        if (it && typeof it === 'object' && ownTime(p, it)) out.push({ id: `${k + 1}.${kind}.${i + 1}`, part: k, kind, it });
+      });
+    }
+  });
+  return out;
+}
+
+/** The topics found in the parts done so far, each with its last value, for the next part. */
+function earlierTopics(parts) {
+  const last = new Map();
+  for (const x of partItems(parts)) {
+    if (!x.it.topic) continue;
+    const key = `${x.kind}:${x.it.topic}`, old = last.get(key);
+    if (!old || x.part > old.part || (x.part === old.part && (atOf(x.it) ?? 0) >= (atOf(old.it) ?? 0))) last.set(key, x);
+  }
+  const lines = [...last.values()].sort((a, b) => (atOf(a.it) ?? 0) - (atOf(b.it) ?? 0))
+    .map(x => `- ${x.it.topic} (${ITEM_KINDS[x.kind]}${atOf(x.it) !== null ? `, ${stamp(x.it.t)}` : ''}): ${itemText(x.kind, x.it)}`);
+  const kept = [];
+  for (let i = lines.length - 1, n = 0; i >= 0 && n + lines[i].length < EARLIER_MAX; n += lines[i].length + 1, i--) kept.unshift(lines[i]);
+  return kept.join('\n');
+}
+
+/** The last, small call: title, summary, speakers, and which earlier items a later item on the same topic replaced. */
+function finishPrompt(meta, name, parts, labels, onScreen) {
+  const shown = Object.entries(onScreen || {}).map(([label, x]) => `- ${label}: the screen showed "${x.name}" as speaking during ${Math.round(x.share * 100)}% of the ${x.seconds.toFixed(1)} s this voice talked while a name was shown`).join('\n');
+  const items = partItems(parts), byTopic = new Map();
+  for (const x of items) if (x.it.topic) byTopic.set(`${x.kind}:${x.it.topic}`, [...(byTopic.get(`${x.kind}:${x.it.topic}`) || []), x]);
+  const compare = [...byTopic.values()].filter(xs => new Set(xs.map(x => x.part)).size > 1)
+    .map(xs => xs.map(x => `- ${x.id} [${atOf(x.it) !== null ? stamp(x.it.t) : '?'}] ${ITEM_KINDS[x.kind]} ${x.it.topic}: ${itemText(x.kind, x.it)}`).join('\n')).join('\n\n');
+  const each = parts.map((p, k) => `PART ${k + 1} (${stamp(p.from)} to ${stamp(p.to)}): ${(p.analysis && p.analysis.title) || ''}
+Summary: ${(p.analysis && p.analysis.summary) || ''}
+Kind: ${(p.analysis && p.analysis.kind) || ''} · call date: ${(p.analysis && p.analysis.call_date) || 'null'}
+Speakers: ${JSON.stringify((p.analysis && p.analysis.speakers) || [])}`).join('\n\n');
+  return `You are finishing the record of a recording named "${name}" (${stamp(meta.duration)} long, language ${meta.language || 'unknown'}).
+It was too long for one go, so it was done in ${parts.length} parts, one after another; below is what each part found. ${BOUNDARY}
+
+Rules:
+- "title" and "summary" (5 to 10 sentences) are about the whole recording: what it is about and what came out of it.
+- "speakers": one entry for each label (${labels.length ? labels.join(', ') : 'none'}). Take the name with the most evidence across the parts and
+  the speaking indicator; name null when no part had evidence. Join the evidence in plain words.
+- "call_date": only a date a part found in the recording, else null.
+- "replaced": in ITEMS ON THE SAME TOPIC IN MORE THAN ONE PART, when a later item gives a new value for the same thing (a change of
+  mind, a correction, a new number), list the earlier id as replaced by the later id. An item that only adds something (another row,
+  another detail) is not replaced. Never replace a later item by an earlier one.
+
+${each}
+
+THE SCREEN'S SPEAKING INDICATOR (measured over the whole recording):
+${shown || '(the screen never showed who was speaking)'}
+
+ITEMS ON THE SAME TOPIC IN MORE THAN ONE PART:
+${compare || '(none)'}
+
+Answer with JSON only, no other words, in exactly this shape:
+{
+ "title": "...",
+ "summary": "...",
+ "kind": "client call | meeting | presentation | tutorial | demo | interview | other",
+ "call_date": "YYYY-MM-DD or null",
+ "speakers": [{"label": "SPEAKER_00", "name": "... or null", "role": "... or null", "side": "client | team | unknown", "evidence": "how you know"}],
+ "replaced": [{"id": "1.requirements.2", "by": "3.requirements.1", "why": "..."}]
+}`;
+}
+
+/** Joins the parts into one report of the same shape as a report made in one go. */
+function mergeParts(parts, fin = {}) {
+  const items = partItems(parts), byId = new Map(items.map(x => [x.id, x]));
+  const gone = new Map();
+  for (const r of Array.isArray(fin.replaced) ? fin.replaced : []) {
+    const old = r && byId.get(String(r.id)), by = r && byId.get(String(r.by));
+    if (!old || !by || old === by || gone.has(by.id)) continue;
+    const later = by.part > old.part || (by.part === old.part && (atOf(by.it) ?? 0) > (atOf(old.it) ?? 0));
+    if (later) gone.set(old.id, by);
+  }
+  const a = { title: '', summary: '', kind: '', call_date: null, speakers: [], people: [], requirements: [], decisions: [], action_items: [], changes: [], facts: [],
+    topics: [], questions: [], only_on_screen: [], only_said: [], speaker_doubts: [], unclear: [] };
+  for (const x of items) if (!gone.has(x.id)) a[x.kind].push(x.it);
+  const seenPeople = new Set();
+  parts.forEach(p => {
+    const r = p.analysis || {};
+    for (const key of ['changes', 'topics', 'questions', 'speaker_doubts']) for (const it of Array.isArray(r[key]) ? r[key] : []) if (it && ownTime(p, it)) a[key].push(it);
+    for (const key of ['only_on_screen', 'only_said', 'unclear']) for (const it of Array.isArray(r[key]) ? r[key] : []) if (it && !a[key].includes(it)) a[key].push(it);
+    for (const person of Array.isArray(r.people) ? r.people : []) {
+      const key = String((person && person.name) || '').trim().toLowerCase();
+      if (key && !seenPeople.has(key)) { seenPeople.add(key); a.people.push(person); }
+    }
+  });
+  for (const [id, by] of gone) {                   // a replaced value stays in the record as a change
+    const old = byId.get(id).it, topic = old.topic || by.it.topic || '';
+    if (a.changes.some(c => c && c.topic === topic && (atOf(c) ?? 0) >= (atOf(old) ?? 0))) continue;
+    a.changes.push({ t: atOf(by.it), topic, before: itemText(byId.get(id).kind, old), after: itemText(by.kind, by.it), said_by: by.it.said_by ?? null, quote: by.it.quote || '' });
+  }
+  const order = (x, y) => (atOf(x) ?? Infinity) - (atOf(y) ?? Infinity);
+  for (const key of ['requirements', 'decisions', 'action_items', 'changes', 'facts', 'topics', 'questions', 'speaker_doubts']) a[key].sort(order);
+  const first = key => parts.map(p => p.analysis && p.analysis[key]).find(v => v);
+  a.title = fin.title || first('title') || '';
+  a.summary = fin.summary || parts.map(p => (p.analysis && p.analysis.summary) || '').filter(Boolean).join(' ');
+  a.kind = fin.kind || first('kind') || '';
+  a.call_date = fin.call_date || first('call_date') || null;
+  if (Array.isArray(fin.speakers) && fin.speakers.length) a.speakers = fin.speakers;
+  else {
+    const map = new Map();
+    for (const p of parts) for (const sp of (p.analysis && p.analysis.speakers) || []) if (sp && sp.label && (!map.has(sp.label) || (!map.get(sp.label).name && sp.name))) map.set(sp.label, sp);
+    a.speakers = [...map.values()];
+  }
+  a.report_parts = parts.length;
+  return a;
+}
+
 // ---------------------------------------------------------------- the report as text
 
 /** "Dana (client)" for a label the report named, else the label itself. */
@@ -352,7 +524,7 @@ function markdown(job, a, meta, transcript, frames) {
 
 - File: ${job.name}
 - Length: ${stamp(meta.duration)} · Language: ${meta.language || 'none'} · Pictures read: ${frames.length} · Spoken parts: ${transcript.length}
-- Made: ${new Date(job.finished || Date.now()).toISOString()}
+- Made: ${new Date(job.finished || Date.now()).toISOString()}${job.parts > 1 ? ` · Report written in ${job.parts} parts of about 10 minutes` : ''}
 
 ## Summary
 ${a.summary || ''}
@@ -404,14 +576,23 @@ ${frames.map(f => `### [${fstamp(f.t)} to ${fstamp(f.to ?? f.t)}] ${f.file}\n${(
 `;
 }
 
+/** A file name that is safe in a folder: no folder part, no characters Windows refuses. */
+function cleanName(name) {
+  return String(name || 'video.mp4').split(/[\\/]/).pop().trim().replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 200) || 'video.mp4';
+}
+
 // ---------------------------------------------------------------- the jobs
 
 class Videos {
-  constructor({ dataDir, log = () => {}, model = '', fps = 30, speech = 'large-v3-turbo', words = '', uv = findUv(), ask = askClaude, send = null }) {
+  constructor({ dataDir, log = () => {}, model = LOOK_MODEL, reportModel = '', parallel = PARALLEL, backoff = 30_000, fps = 10, speech = 'large-v3-turbo', words = '', uv = findUv(), ask = askClaude, send = null, drive = null, reportOpts = {} }) {
     this.root = path.join(dataDir, 'videos');
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
     Object.assign(this, { log, model, fps, speech, words, uv, ask, send: send || ((...a) => require('./kafa-brain.js').sendRecording(...a)) });
+    Object.assign(this, { reportModel, parallel: Math.max(1, Math.floor(Number(parallel)) || PARALLEL), backoff });
+    this.reportOpts = reportOpts;                   // { partSeconds, oneGoSeconds, maxChars } for checks; the defaults are for real use
+    this.drive = drive || ((...a) => require('./drive.js').download(...a));
     this.jobs = new Map();
+    this.pulls = new Map();                         // job id → AbortController of a Google Drive download
     this.busy = null;
     for (const id of fs.readdirSync(this.root)) {
       const job = readJson(path.join(this.root, id, 'job.json'));
@@ -419,6 +600,7 @@ class Videos {
       if (job.state === 'running' || job.state === 'uploading') job.state = job.state === 'uploading' ? 'error' : 'queued';   // stopped half way: start that step again
       if (job.state === 'error' && !job.message) job.message = 'The upload did not finish. Please add the video again.';
       this.jobs.set(id, job);
+      if (job.state === 'downloading' && !job.hidden) setImmediate(() => this.pull(job));   // a Drive download cut by a restart goes on
     }
     setImmediate(() => this.next());
   }
@@ -431,14 +613,14 @@ class Videos {
     return [...this.jobs.values()].filter(j => !j.hidden).sort((a, b) => b.added - a.added).map(j => ({
       id: j.id, name: j.name, size: j.size, added: j.added, state: j.state, step: j.step, steps: STEPS, done: j.done, total: j.total, note: j.note,
       folder: this.dir(j.id), message: j.message, duration: j.duration, frames: j.frames, segments: j.segments, speakers: j.speakers, finished: j.finished, cost: j.cost, title: j.title,
-      published: j.published || null,
+      published: j.published || null, drive: !!j.drive, resumable: !!j.resumable,
     }));
   }
 
   /** Saves the upload as it comes in. Resolves with the job, or rejects and leaves an error job. */
   upload(req, name) {
     const id = `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
-    const clean = String(name || 'video.mp4').split(/[\\/]/).pop().replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 200) || 'video.mp4';
+    const clean = cleanName(name);
     const size = Number(req.headers['content-length']) || 0;
     if (size > MAX_SIZE) return Promise.reject(new Error('This video is bigger than 20 GB.'));
     fs.mkdirSync(this.dir(id), { mode: 0o700 });
@@ -469,6 +651,53 @@ class Videos {
       });
       req.pipe(out);
     });
+  }
+
+  /** A Google Drive link: Claude Watch downloads the video itself (drive.js), then it goes on like an upload. */
+  fromDrive(link) {
+    const d = require('./drive.js').driveId(link);
+    if (!d.id) throw Object.assign(new Error(d.problem), { status: 400 });
+    const id = `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.mkdirSync(this.dir(id), { mode: 0o700 });
+    const job = { id, name: 'Google Drive video', size: 0, added: Date.now(), state: 'downloading', step: 'upload', done: 0, total: 0, drive: d.id };
+    this.jobs.set(id, job);
+    this.save(job);
+    this.pull(job);
+    return job;
+  }
+
+  /** Try again after a broken Drive download: goes on from the bytes already saved. */
+  retry(id) {
+    const job = this.jobs.get(id);
+    if (!job || !job.drive || job.hidden || job.state !== 'error' || this.pulls.has(id)) return false;
+    this.set(job, { state: 'downloading', message: '', resumable: false });
+    this.pull(job);
+    return true;
+  }
+
+  async pull(job) {
+    const file = path.join(this.dir(job.id), 'source.mp4');
+    let from = 0;
+    try { from = fs.statSync(file).size; } catch { /* a new download */ }
+    const stop = new AbortController();
+    this.pulls.set(job.id, stop);
+    let saved = 0;
+    try {
+      const r = await this.drive(job.drive, file, {
+        from, signal: stop.signal, maxSize: MAX_SIZE,
+        onStart: s => this.set(job, { name: s.name ? cleanName(s.name) : job.name, size: s.total || job.size, total: s.total || 0, done: from }),
+        onProgress: (got, total) => { Object.assign(job, { done: got, total }); if (Date.now() - saved > 3000) { saved = Date.now(); this.save(job); } },
+      });
+      if (job.hidden) return;
+      this.set(job, { state: 'queued', step: 'prepare', size: r.size, done: 0, total: 0, message: '', resumable: false });
+      this.log(`  Video downloaded from Google Drive: ${job.name}`);
+      this.next();
+    } catch (e) {
+      if (!job.hidden) this.set(job, { state: 'error', message: e.message, resumable: !!e.resumable });
+      this.log(`  Google Drive video ${job.name}: ${e.message}`);
+    } finally {
+      this.pulls.delete(job.id);
+    }
   }
 
   /** The finished report: 'json', 'md' or the transcript 'txt'. */
@@ -536,16 +765,36 @@ class Videos {
   hide(id) {
     const job = this.jobs.get(id);
     if (!job) return false;
-    if (this.busy && this.busy.id === id && this.busy.child) this.busy.child.kill();
+    if (this.busy && this.busy.id === id) this.stopChildren();
+    if (this.pulls.has(id)) this.pulls.get(id).abort();     // a Drive download stops too
     this.set(job, { hidden: true, state: job.state === 'done' ? 'done' : 'stopped' });
     return true;
+  }
+
+  /** Stops every program the running job started (up to 5 Claude Codes reading pictures, or video-tools.py). */
+  stopChildren() {
+    if (!this.busy) return;
+    for (const c of this.busy.children) { try { c.kill(); } catch { /* already gone */ } }
+    this.busy.children.clear();
+  }
+
+  /** Closing Claude Watch: the running job stops, and starts again from where it was at the next start. */
+  stopAll() {
+    this.stopChildren();
+  }
+
+  /** Remembers a program the running job started, until it ends. */
+  track(child) {
+    if (!this.busy || !child) return;
+    this.busy.children.add(child);
+    if (typeof child.once === 'function') child.once('close', () => this.busy && this.busy.children.delete(child));
   }
 
   async next() {
     if (this.busy) return;
     const job = [...this.jobs.values()].filter(j => j.state === 'queued' && !j.hidden).sort((a, b) => a.added - b.added)[0];
     if (!job) return;
-    this.busy = { id: job.id, child: null };
+    this.busy = { id: job.id, children: new Set() };
     try {
       await this.run(job);
     } catch (e) {
@@ -578,33 +827,50 @@ class Videos {
     const groups = [];
     for (let i = 0; i < moments.length; i += BATCH) groups.push(moments.slice(i, i + BATCH));
     let cost = job.cost || 0;
-    const seen = [];
-    for (const [i, group] of groups.entries()) {
-      if (job.hidden) throw new Error('Stopped.');
-      const file = path.join(lookDir, `group-${String(i).padStart(4, '0')}.json`);
-      let notes = readJson(file);
-      if (!notes) {
-        this.set(job, { step: 'look', done: i, total: groups.length, note: `Claude is reading pictures ${i * BATCH + 1}–${i * BATCH + group.length} of ${moments.length}` });
-        const r = await this.ask(lookPrompt(group), { cwd: dir, model: this.model, onSpawn: c => { if (this.busy) this.busy.child = c; } });
-        const list = jsonIn(r.text);
-        // Every picture must come back. One that Claude left out gets an empty entry that says so, instead of vanishing.
-        notes = group.map(f => ({ file: f.file, t: f.t, ...((Array.isArray(list) ? list : []).find(x => x && x.file === f.file) || { missing: true, visual: '[Claude gave no notes for this picture]' }) }));
-        writeJson(file, notes);
-        cost += r.cost;
-        this.set(job, { cost });
-      }
-      // The times and words always come from align(), never from Claude's answer.
-      seen.push(...group.map(m => ({ ...(notes.find(n => n.file === m.file) || {}), ...m })));
-    }
+    const notes = await this.lookAll(job, dir, lookDir, groups, c => { cost += c; this.set(job, { cost }); });
+    // The times and words always come from align(), never from Claude's answer.
+    const seen = groups.flatMap((group, i) => group.map(m => ({ ...(notes[i].find(n => n.file === m.file) || {}), ...m })));
 
     // 3. combine
     if (job.hidden) throw new Error('Stopped.');
-    this.set(job, { step: 'combine', done: 0, total: 1, note: 'Claude is putting what was said and shown together' });
-    const onScreen = screenSpeakers(seen, transcript);
-    const r = await this.ask(combinePrompt(meta, transcript, seen, job.name, labelsOf(transcript), onScreen), { cwd: dir, model: this.model, onSpawn: c => { if (this.busy) this.busy.child = c; } });
-    const analysis = jsonIn(r.text);
-    if (labelsOf(transcript).length) analysis.speakers = nameFromScreen(analysis.speakers, onScreen, labelsOf(transcript));
-    cost += r.cost;
+    const onScreen = screenSpeakers(seen, transcript), labels = labelsOf(transcript);
+    const plan = reportPlan(meta, transcript, seen, job.name, labels, onScreen, this.reportOpts);
+    const onSpawn = c => this.track(c), model = this.reportModel;
+    let analysis;
+    if (plan.length === 1) {
+      this.set(job, { step: 'combine', done: 0, total: 1, note: 'Claude is putting what was said and shown together' });
+      const r = await this.ask(plan[0].prompt, { cwd: dir, model, onSpawn });
+      analysis = jsonIn(r.text);
+      cost += r.cost;
+    } else {
+      // A long recording: one part after another, each saved when done, so a restart goes on from the next part.
+      const partDir = path.join(dir, 'report-parts');
+      fs.mkdirSync(partDir, { recursive: true });
+      const parts = [];
+      for (const [i, s] of plan.entries()) {
+        if (job.hidden) throw new Error('Stopped.');
+        const file = path.join(partDir, `part-${String(i + 1).padStart(3, '0')}-of-${String(plan.length).padStart(3, '0')}.json`);
+        let done = readJson(file);
+        if (!done) {
+          this.set(job, { step: 'combine', done: i, total: plan.length + 1, note: `Claude is writing the report for ${stamp(s.from)}–${stamp(s.to)} (part ${i + 1} of ${plan.length})` });
+          const prompt = combinePrompt(meta, s.transcript, s.moments, job.name, labels, onScreen, { part: { k: i + 1, n: plan.length, from: s.from, to: s.to }, leadIn: s.leadIn, earlier: earlierTopics(parts) });
+          const r = await this.ask(prompt, { cwd: dir, model, onSpawn });
+          done = { from: s.from, to: s.to, analysis: jsonIn(r.text) };
+          writeJson(file, done);
+          cost += r.cost;
+          this.set(job, { cost });
+        }
+        parts.push(done);
+      }
+      if (job.hidden) throw new Error('Stopped.');
+      this.set(job, { step: 'combine', done: plan.length, total: plan.length + 1, note: `Claude is joining the ${plan.length} parts into one report` });
+      const r = await this.ask(finishPrompt(meta, job.name, parts, labels, onScreen), { cwd: dir, model, onSpawn });
+      analysis = mergeParts(parts, jsonIn(r.text));
+      cost += r.cost;
+    }
+    const reportParts = analysis.report_parts || 1;
+    delete analysis.report_parts;
+    if (labels.length) analysis.speakers = nameFromScreen(analysis.speakers, onScreen, labels);
     const finished = Date.now();
     const name = namer(analysis.speakers);
     const full = {
@@ -614,13 +880,65 @@ class Videos {
       frames: seen.map(f => ({ t: f.t, to: f.to, file: f.file, screen_text: f.screen_text || '', visual: f.visual || '', change: f.change || '', link: f.link || '', speaking: f.speaking || '',
         said: f.during.map(l => ({ start: l.start, end: l.end, speaker: l.speaker, text: l.text })), ...(f.missing ? { missing: true } : {}) })),
       made_by: { speech: meta.model, words_hint: meta.words || '', speakers: spk.engine || (spk.error ? `failed: ${spk.error}` : 'none'), pictures_per_second: meta.fps,
-        claude_model: this.model || 'default', cost_usd: Math.round(cost * 10000) / 10000 },
+        picture_model: this.model || 'default', report_model: this.reportModel || 'default', cost_usd: Math.round(cost * 10000) / 10000, report_parts: reportParts },
     };
     writeJson(path.join(dir, 'analysis.json'), full);
     if (labelsOf(transcript).length) fs.writeFileSync(path.join(dir, 'transcript.txt'), transcript.map(s => `[${stamp(s.start)}] ${name(s.speaker) || who(s.speaker)}: ${s.text}\n`).join(''));
-    fs.writeFileSync(path.join(dir, 'analysis.md'), markdown({ ...job, finished }, analysis, meta, transcript, full.frames.map(f => ({ ...f }))));
+    fs.writeFileSync(path.join(dir, 'analysis.md'), markdown({ ...job, finished, parts: reportParts }, analysis, meta, transcript, full.frames.map(f => ({ ...f }))));
     this.set(job, { state: 'done', step: 'done', done: 1, total: 1, note: '', finished, cost, title: analysis.title || '' });
     this.log(`  Video done: ${job.name}`);
+  }
+
+  /**
+   * Reads every group of pictures not read yet, `parallel` at the same time. Each group is saved when done (look/group-NNNN.json), so a
+   * restart asks only the missing ones. The notes come back in group order. A rate limit puts the group back and reads fewer at a time
+   * (5 → 3 → 1) after a wait; any other problem stops the job once the groups being read are done and saved.
+   */
+  lookAll(job, dir, lookDir, groups, addCost) {
+    const fileOf = i => path.join(lookDir, `group-${String(i).padStart(4, '0')}.json`);
+    const notes = groups.map((_, i) => readJson(fileOf(i)));
+    const todo = groups.map((_, i) => i).filter(i => !notes[i]), tries = new Map();
+    let width = this.parallel, active = 0, done = groups.length - todo.length, failed = null, waitUntil = 0;
+    const note = () => this.set(job, { step: 'look', done, total: groups.length,
+      note: `Claude is reading pictures: ${done} of ${groups.length} groups done (${width} at a time)` });
+    note();
+    return new Promise((resolve, reject) => {
+      const pump = () => {
+        if (failed || job.hidden) {
+          if (!active) reject(failed && !job.hidden ? failed : new Error('Stopped.'));
+          return;
+        }
+        if (!todo.length && !active) return resolve(notes);
+        if (Date.now() < waitUntil) return;
+        while (active < width && todo.length) {
+          const i = todo.shift();
+          active++;
+          this.ask(lookPrompt(groups[i]), { cwd: dir, model: this.model, onSpawn: c => this.track(c) }).then(r => {
+            const list = jsonIn(r.text);
+            // Every picture must come back. One that Claude left out gets an empty entry that says so, instead of vanishing.
+            notes[i] = groups[i].map(f => ({ file: f.file, t: f.t, ...((Array.isArray(list) ? list : []).find(x => x && x.file === f.file) || { missing: true, visual: '[Claude gave no notes for this picture]' }) }));
+            writeJson(fileOf(i), notes[i]);
+            done++;
+            addCost(r.cost);
+            if (!job.hidden) note();
+          }).catch(e => {
+            const msg = String(e && e.message);
+            const n = (tries.get(i) || 0) + 1;
+            if (!job.hidden && !PLAN_LIMIT.test(msg) && RATE_LIMIT.test(msg) && n <= 5) {
+              tries.set(i, n);
+              todo.unshift(i);
+              width = width > 3 ? 3 : 1;
+              const wait = this.backoff * n;
+              waitUntil = Date.now() + wait;
+              setTimeout(pump, wait);
+              this.log(`  Video ${job.name}: ${msg.slice(0, 120)}; reading ${width} at a time`);
+              note();
+            } else failed = failed || e;
+          }).finally(() => { active--; pump(); });
+        }
+      };
+      pump();
+    });
   }
 
   prepare(job, dir) {
@@ -628,7 +946,7 @@ class Videos {
     return new Promise((resolve, reject) => {
       const child = spawn(this.uv, ['run', '--quiet', '--script', TOOLS, 'prepare', dir, '--fps', String(this.fps), '--model', this.speech, ...(this.words ? ['--words', this.words] : [])],
         { cwd: dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: '1', HF_HUB_DISABLE_PROGRESS_BARS: '1' } });
-      if (this.busy) this.busy.child = child;
+      this.track(child);
       let buf = '', err = '', problem = '';
       child.stdout.setEncoding('utf8').on('data', d => {
         buf += d;
@@ -638,7 +956,7 @@ class Videos {
           let m;
           try { m = JSON.parse(line); } catch { continue; }
           if (m.step === 'error') problem = m.message;
-          else if (m.step === 'frames') this.set(job, { done: m.done, total: m.total, note: 'Taking pictures at up to 30 a second, minus those that look like the one before' });
+          else if (m.step === 'frames') this.set(job, { done: m.done, total: m.total, note: `Taking pictures at up to ${this.fps} a second, minus those that look like the one before` });
           else if (m.step === 'audio') this.set(job, { done: 0, total: 0, note: 'Taking out the sound' });
           else if (m.step === 'transcribe') this.set(job, { done: m.done, total: m.total, note: m.note ? `Speech to text: ${m.note}` : 'Speech to text (on this computer)' });
           else if (m.step === 'speakers') this.set(job, { done: 0, total: 0, note: m.note || 'Finding who speaks when (on this computer)' });
@@ -658,4 +976,4 @@ function videoWords(file = path.join(__dirname, 'video-words.txt')) {
   return text.split(/\r?\n/).map(l => l.replace(/#.*/, '').trim()).filter(Boolean).join(', ');
 }
 
-module.exports = { videoWords, Videos, askClaude, jsonIn, findUv, lookPrompt, combinePrompt, speakerize, align, namer, screenSpeakers, nameFromScreen, STEPS };
+module.exports = { videoWords, Videos, askClaude, jsonIn, findUv, lookPrompt, combinePrompt, reportPlan, earlierTopics, finishPrompt, mergeParts, speakerize, align, namer, screenSpeakers, nameFromScreen, STEPS };

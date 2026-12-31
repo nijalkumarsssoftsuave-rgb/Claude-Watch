@@ -26,6 +26,11 @@ function pathKey(p) {
   const n = path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '') || '/';
   return WIN ? n.toLowerCase() : n;
 }
+/** The <slug> of a folder: that is how Claude calls the place for the logs of the sessions that were started there. */
+const slug = dir => String(dir || '').replace(/[^a-zA-Z0-9]/g, '-');
+/** Where a session was started, to compare: of a folder, and of the log of a session. Claude cuts a long name after 200 characters and adds a code. */
+const startKey = dir => (WIN ? slug(dir).toLowerCase() : slug(dir)).slice(0, 200);
+const startOfLog = file => startKey(path.basename(path.dirname(file)));
 const isDir = p => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const list = p => { try { return fs.readdirSync(p); } catch { return []; } };
 const readSmall = p => { try { return fs.readFileSync(p, 'utf8'); } catch { return ''; } };
@@ -64,6 +69,15 @@ function findClaudeFolders({ home = os.homedir(), extra = [], env = process.env,
   for (const d of (env.CLAUDE_CONFIG_DIR || '').split(',')) add(d.trim());
   for (const d of extra) add(d);
   return [...found.values()];
+}
+
+/**
+ * The Claude folders of this user, each with what CLAUDE_CONFIG_DIR has to be to use it: '' for the main one.
+ * Those of other users of the computer are left out: Claude Watch never starts a Claude Code for them.
+ */
+function ownFolders(folders, home = os.homedir()) {
+  const main = pathKey(path.join(home, '.claude')), users = `${pathKey(usersDir(home))}/`, mine = `${pathKey(home)}/`;
+  return folders.filter(f => !(pathKey(f).startsWith(users) && !pathKey(f).startsWith(mine))).map(f => ({ folder: f, dir: pathKey(f) === main ? '' : f }));
 }
 
 // ---------------------------------------------------------------- reading log lines
@@ -190,9 +204,10 @@ function parseEntry(buf) {
   if (buf.length < 20 || buf[0] !== 123) return null;
   const isAssistant = buf.includes('"type":"assistant"');
   if (!isAssistant && !buf.includes('"type":"user"')) {
-    if (buf.length > 4096 || !(buf.includes('-title"') || buf.includes('"type":"agent-name"') || buf.includes('"type":"summary"'))) return null;
+    if (buf.length > 4096 || !(buf.includes('-title"') || buf.includes('"type":"agent-name"') || buf.includes('"type":"summary"') || buf.includes('"type":"pr-link"'))) return null;
     const j = json(buf);
     if (!j) return null;
+    if (j.type === 'pr-link') return /^https:\/\/[^\s"'<>\\]{4,300}$/.test(j.prUrl || '') ? { type: 'pr', url: j.prUrl, n: Number(j.prNumber) || 0 } : null;      // Claude notes the pull request it opened
     if (j.type === 'custom-title' && j.customTitle) return { type: 'title', rank: 3, title: j.customTitle };
     if (j.type === 'agent-name' && j.agentName) return { type: 'title', rank: 2, title: j.agentName };
     if (j.type === 'ai-title' && j.aiTitle) return { type: 'title', rank: 2, title: j.aiTitle };
@@ -427,6 +442,7 @@ class SessionLog {
     this.model = '';
     this.title = '';
     this.titleRank = 0;
+    this.pr = null;            // { url, n }: the pull request that this session opened last
     this.repo = null;
   }
 
@@ -482,6 +498,7 @@ class SessionLog {
       }
       return;
     }
+    if (e.type === 'pr') { this.pr = { url: e.url, n: e.n }; return; }
     if (e.type === 'title') {
       if (e.rank >= this.titleRank) { this.title = oneLine(e.title); this.titleRank = e.rank; }
       return;
@@ -538,19 +555,45 @@ const PATHS = WIN ? /(?<![a-zA-Z])[a-zA-Z]:\/(?!\/)[^"'`<>|*?\n]+/g : /(?<![^\s"
 /** What is really there at the top of the disk, because "/api/users" in a command is not a folder. */
 const TOP = WIN ? null : new Set(list('/'));
 
+/** Where a ".git" file points to, or '' if there is no such file. */
+function pointsTo(file, from) {
+  const m = /gitdir:\s*(.+)/.exec(readSmall(file));
+  return m ? path.resolve(from, m[1].trim()) : '';
+}
+
+/** A worktree is called like its folder. Some tools name that folder after the repo and only the one above it differs, so then both. */
+function treeName(dir, root) {
+  const name = path.basename(dir);
+  return name.toLowerCase() === path.basename(root).replace(/\.git$/, '').toLowerCase() ? `${path.basename(path.dirname(dir))}/${name}` : name;
+}
+
 /** Turns a folder into the repo it belongs to. Git worktrees belong to their main repo. */
 class Repos {
-  constructor(saved = []) {
+  /** Both lists are [worktree folder, main repo]: `saved` is what git said about them, `told` what "git worktree add" commands in the logs said. */
+  constructor(saved = [], told = []) {
     this.cache = new Map();
     this.kids = new Map();
     this.heads = new Map();
     this.raw = new Map();
     this.learned = new Set();
-    this.saved = new Map(saved);   // worktree folder -> main repo, so that deleted worktrees still count for it
+    this.saved = new Map(saved);   // so that deleted worktrees still count for their main repo
+    this.told = new Map(told);     // and also the ones that git itself has forgotten
   }
 
+  /** `tree` is the worktree of the repo that this is: { key, name, root }, or null for its main folder. */
   make(root, checkout, gitDir) {
-    return { key: pathKey(root), name: path.basename(root).replace(/\.git$/, '') || root, root, isRepo: true, checkout, gitDir };
+    const key = pathKey(root), own = pathKey(checkout);
+    return { key, name: path.basename(root).replace(/\.git$/, '') || root, root, isRepo: true, gitDir, tree: own === key ? null : { key: own, name: treeName(checkout, root), root: checkout } };
+  }
+
+  /** The main repo of a worktree that is gone, or undefined. */
+  mainOf(key) { return this.saved.get(key) || this.told.get(key); }
+
+  /** News from "git worktree add" commands: [worktree folder, main repo] pairs. */
+  hear(pairs) {
+    let news = false;
+    for (const [k, root] of pairs) if (this.told.get(k) !== root) { this.told.set(k, root); news = true; }
+    if (news) { this.cache.clear(); this.raw.clear(); }
   }
 
   readGit(dir) {
@@ -558,12 +601,18 @@ class Repos {
     let st;
     try { st = fs.statSync(g); } catch { return null; }
     if (st.isDirectory()) { this.learn(dir, g); return this.make(dir, dir, g); }
-    const m = /gitdir:\s*(.+)/.exec(readSmall(g));
-    if (!m) return null;
-    const gitDir = path.resolve(dir, m[1].trim());
+    const gitDir = pointsTo(g, dir);
+    if (!gitDir) return null;
     const w = /^(.*)\/worktrees\/[^/]+$/.exec(gitDir.replace(/\\/g, '/'));
-    if (!w) return this.make(dir, dir, gitDir);           // a submodule is its own repo
-    const root = path.resolve(w[1].replace(/\/\.git$/, ''));
+    if (!w) { this.learn(dir, gitDir); return this.make(dir, dir, gitDir); }           // a submodule is its own repo
+    let root = path.resolve(w[1]);
+    const up = path.dirname(root), hidden = pointsTo(path.join(up, '.git'), up);
+    // Some people hide a bare repo next to its worktrees: "shop/.bare", and a file "shop/.git" that points to it. Then the repo is "shop" too.
+    if (path.basename(root) === '.git' || (hidden && pathKey(hidden) === pathKey(root))) root = up;
+    else {                                               // the git folder of a submodule is inside the repo above it, and says where the submodule is
+      const home = /^\s*worktree\s*=\s*"?(.+?)"?\s*$/m.exec(readSmall(path.join(root, 'config')));
+      if (home) root = path.resolve(root, home[1]);
+    }
     this.saved.set(pathKey(dir), root);
     return this.make(root, dir, gitDir);
   }
@@ -586,18 +635,18 @@ class Repos {
     const now = Date.now();
     if (hit && hit.until > now) return hit.value;
     let value = this.readGit(dir);
-    if (!value && this.saved.has(key) && !isDir(dir)) value = this.make(this.saved.get(key), dir, null);
     if (!value) {
-      const m = /^(.+?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(dir + path.sep);
-      const up = m && !isDir(dir) ? m[1] : path.dirname(dir);
-      value = up === dir ? null : this.find(up);
+      const up = path.dirname(dir);
+      value = up === dir ? null : this.find(up);           // first, because a repo above it also tells about its worktrees
+      const main = this.mainOf(key) || (value && /[\\/]\.claude[\\/]worktrees[\\/][^\\/]+$/.test(dir) ? value.root : '');      // Claude Code makes its worktrees there
+      if (main && !isDir(dir)) value = this.make(main, dir, null);
     }
     if (this.cache.size > 20_000) this.cache.clear();
     this.cache.set(key, { value, until: now + (value ? 10 : 2) * MIN });
     return value;
   }
 
-  /** Folders directly inside `dir` that are repos. */
+  /** Folders directly inside `dir` that are repos. `sub`: the repo `dir` calls it a submodule. */
   childRepos(dir) {
     const key = pathKey(dir);
     const hit = this.kids.get(key);
@@ -611,8 +660,17 @@ class Repos {
         .map(e => ({ name: e.name.toLowerCase(), dir: path.join(dir, e.name) }));
     } catch { /* not readable or gone */ }
     for (const k of value) if (isDir(path.join(k.dir, '.git'))) this.learn(k.dir, path.join(k.dir, '.git'));
+    const subs = value.length ? readSmall(path.join(dir, '.gitmodules')).toLowerCase().matchAll(/^\s*path\s*=\s*"?(.+?)"?\s*$/gm) : [];
+    for (const [, name] of subs) for (const k of value) if (k.name === name) k.sub = true;
     this.kids.set(key, { value, until: now + 5 * MIN });
     return value;
+  }
+
+  /** The repos that lie directly in this folder. A worktree is not one, and neither is a submodule of the repo that this folder is or is in. */
+  reposIn(dir) {
+    const own = this.find(dir), git = own && own.gitDir ? `${pathKey(own.gitDir)}/` : '';
+    return this.childRepos(dir).filter(k => !k.sub).map(k => this.find(k.dir))
+      .filter(r => r && !r.tree && r.key !== (own && own.key) && !(git && pathKey(r.gitDir).startsWith(git)));
   }
 
   /**
@@ -622,7 +680,7 @@ class Repos {
   folder(dir) {
     let pick = path.resolve(dir);
     if (TEMP.some(d => `${pathKey(pick)}/`.startsWith(`${pathKey(d)}/`))) {
-      return { key: pathKey(TEMP[0]), name: 'Temporary files', root: TEMP[0], isRepo: false, holds: true, checkout: null, gitDir: null };
+      return { key: pathKey(TEMP[0]), name: 'Temporary files', root: TEMP[0], isRepo: false, holds: true, temp: true, gitDir: null, tree: null };
     }
     if (!this.childRepos(pick).length) {
       for (let below = pick, up = path.dirname(pick); up !== path.dirname(up); below = up, up = path.dirname(up)) {     // not a whole drive
@@ -630,15 +688,15 @@ class Repos {
       }
     }
     const holds = this.childRepos(pick).length > 0;
-    return { key: pathKey(pick), name: path.basename(pick) || pick, root: pick, isRepo: false, holds, checkout: null, gitDir: null };
+    return { key: pathKey(pick), name: path.basename(pick) || pick, root: pick, isRepo: false, holds, gitDir: null, tree: null };
   }
 
-  /** A worktree that is gone, but that its main repo still knows. */
+  /** A worktree that is gone, but that its main repo or a log still knows. */
   deletedWorktree(dir) {
     for (let d = dir; ; d = path.dirname(d)) {
       if (!isDir(d)) {
         this.childRepos(path.dirname(d));                 // makes sure the repos next to it have been asked
-        const root = this.saved.get(pathKey(d));
+        const root = this.mainOf(pathKey(d));
         if (root) return this.make(root, d, null);
       }
       if (path.dirname(d) === d) return null;
@@ -793,6 +851,7 @@ class Live {
     this.missing = new Map();    // session id -> when we last looked for its log in vain
     this.helpers = new Map();
     this.asked = new Map();
+    this.hidden = () => false;   // hidden(pid): a Claude that Claude Watch started itself to read Jira or to answer a question. It is not on the dashboard.
   }
 
   /** Status files of one folder, or null if this Claude version has none. */
@@ -817,8 +876,7 @@ class Live {
     if (known) return known;
     if (Date.now() - (this.missing.get(id) || 0) < 5000) return null;
     const root = path.join(folder, 'projects');
-    const guess = String(cwd || '').replace(/[^a-zA-Z0-9]/g, '-');
-    for (const d of [guess, ...list(root)]) {
+    for (const d of [slug(cwd), ...list(root)]) {
       const file = path.join(root, d, `${id}.jsonl`);
       if (d && fs.existsSync(file)) {
         const log = new SessionLog(file, this.repos);
@@ -890,8 +948,8 @@ class Live {
     return {
       id: rec.sessionId, open: true, auto: isAuto(via), via, where: whereName(via), title: clip(title, 160),
       ...d, folder: cwd, repo: repo && { key: repo.key, name: repo.name, root: repo.root, isRepo: repo.isRepo },
-      branch: this.repos.branch(repo), model: (log && log.model) || '', startedAt: rec.startedAt || 0, lastAt: (log && log.lastTs) || 0,
-      file: log ? log.file : '',
+      tree: (repo && repo.tree) || null, branch: this.repos.branch(repo), model: (log && log.model) || '', startedAt: rec.startedAt || 0, lastAt: (log && log.lastTs) || 0,
+      pr: (log && log.pr) || null, file: log ? log.file : '', cwd: rec.cwd || '',                       // the status file says where the session was started
     };
   }
 
@@ -902,7 +960,7 @@ class Live {
       const status = this.readStatus(folder);
       if (!status) { for (const s of this.fromLogsOnly(folder, now)) byId.set(s.id, s); continue; }
       for (const rec of status) {
-        if (!this.processes.alive(rec.pid, rec.procStart, rec.pidDomain)) continue;
+        if (this.hidden(rec.pid) || !this.processes.alive(rec.pid, rec.procStart, rec.pidDomain)) continue;
         const s = this.describe(rec, this.findLog(folder, rec.sessionId, rec.cwd), now);
         const other = byId.get(s.id);                    // the same session open in two windows: keep the newer news
         if (!other || other.since < s.since) byId.set(s.id, s);
@@ -1044,6 +1102,6 @@ function listLogs(folders) {
 }
 
 module.exports = {
-  MIN, STUCK_AFTER, pathKey, startOfDay, clip, oneLine, findClaudeFolders, readLines, parseEntry, cleanPrompt, FROM_YOU, findQuestion, isYesNo, toolText, questionText, planText,
-  worktreesAdded, decide, SessionLog, Repos, Processes, Live, whereName, isAuto, readDetail, listLogs, readUsage, limitsIn,
+  MIN, STUCK_AFTER, pathKey, startKey, startOfLog, startOfDay, clip, oneLine, findClaudeFolders, ownFolders, readLines, parseEntry, cleanPrompt, FROM_YOU, findQuestion, isYesNo, toolText, questionText, planText,
+  worktreesAdded, decide, SessionLog, Repos, treeName, typed, Processes, Live, whereName, isAuto, readDetail, listLogs, readUsage, limitsIn,
 };

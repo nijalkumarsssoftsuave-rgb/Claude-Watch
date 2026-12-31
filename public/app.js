@@ -16,7 +16,8 @@ const SHOW = { needs: 25, working: 8, stuck: 8, finished: 8 };
 const MIN = 60_000, HOUR = 60 * MIN;
 
 const saved = (() => { try { return JSON.parse(localStorage.getItem('claude-watch')) || {}; } catch { return {}; } })();
-const ui = { repo: '', auto: false, alerts: false, range: 'today', theme: '', metric: 'ms', sort: 'cost', desc: true, ...saved, only: '', all: {}, quiet: false, find: '' };
+const ui = { auto: false, alerts: false, range: 'today', theme: '', metric: 'ms', sort: 'cost', desc: true, ...saved, only: '', all: {}, quiet: false, find: '' };
+if (typeof ui.repo !== 'string') ui.repo = '';    // "All repos": the one repo the list on the Now page shows, '' for every one
 const narrow = () => matchMedia('(max-width: 1200px)').matches;    // numbers two by two, lists below them
 const motionOk = () => !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const save = () => { try { localStorage.setItem('claude-watch', JSON.stringify({ repo: ui.repo, auto: ui.auto, alerts: ui.alerts, range: ui.range, theme: ui.theme, metric: ui.metric, sort: ui.sort, desc: ui.desc })); } catch { /* private window */ } };
@@ -26,6 +27,7 @@ let tag = '';             // tells the server which answer we already have
 let clock = 0;            // difference between the server's clock and this device's clock
 let lastSeen = 0;
 let report = null;
+let jira = null;          // the Jira tab: jira.js, which comes after this file, puts it here
 
 // ---------------------------------------------------------------- small helpers
 
@@ -42,6 +44,24 @@ function icon(name) {
   return s;
 }
 const button = (cls, text, click) => { const b = el('button', cls, text); b.type = 'button'; b.onclick = click; return b; };
+/** A link to another website, in a new tab. Only a plain address that starts with https:// gets one: for anything else this gives null. */
+function outside(url, cls, ...inside) {
+  let safe = false;
+  try {
+    const u = typeof url === 'string' && /^https:\/\/[^\s<>"'\\]+$/.test(url) ? new URL(url) : null;
+    safe = !!u && u.protocol === 'https:' && !u.username && !u.password;           // an address with a name before an "@" would lead somewhere else than it looks
+  } catch { /* not an address */ }
+  if (!safe) return null;
+  return Object.assign(el('a', cls, ...inside), { href: url, target: '_blank', rel: 'noopener noreferrer' });
+}
+/** The link "Pull request #12" for the pull request that a session opened, or null. */
+const prLink = pr => (pr ? outside(pr.url, 'pr', icon('out'), pr.n ? `Pull request #${pr.n}` : 'Pull request') : null);
+/** What a session has to do with Jira: a small chip with the ticket that it was started for, and the link to its pull request. Null without both. */
+function linksOf(s) {
+  const pr = prLink(s.pr), chip = s.ticket ? button('tchip', s.ticket, () => { if (jira) jira.show(s.ticket); }) : null;
+  if (chip) chip.title = 'Open this ticket';
+  return chip || pr ? el('span', 'links', chip, pr) : null;
+}
 const now = () => Date.now() + clock;
 const many = (n, one, more = `${one}s`) => `${n.toLocaleString('en')} ${n === 1 ? one : more}`;
 
@@ -61,6 +81,9 @@ function when(s) {
   if (s.state === 'stuck') return `Silent for ${t}`;
   return `${t} ago`;
 }
+/** The repo or folder that a session works in, unless it is the one at the top of the page. The name of its worktree stands next to it. */
+const placeOf = s => (!s.repo ? 'No folder' : s.repo.key === data.repo.key ? '' : s.repo.name);
+const treeOf = s => (s.tree ? s.tree.name : '');
 const clockTime = ts => new Date(ts).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
 /** The words above the question or command. */
@@ -157,10 +180,10 @@ const sentLine = s => el('span', 'sent', icon('chat'), el('span', '', `You repli
 
 function item(s) {
   const time = el('span', 'time'), open = () => openSession(s.id);
-  const fields = !!s.ask || s.hint === 'setup';            // a card with fields cannot be one big button
-  const b = fields ? el('div', 'item') : button('item', null, open);
-  if (fields) b.onclick = e => { if (!e.target.closest('form, button') && !String(getSelection())) open(); };
-  b.append(fields ? button('open', el('span', 'title', s.title), open) : el('span', 'title', s.title));
+  const fields = !!s.ask || s.hint === 'setup', links = linksOf(s), parts = fields || !!links;      // a card with fields or links cannot be one big button
+  const b = parts ? el('div', 'item') : button('item', null, open);
+  if (parts) b.onclick = e => { if (!e.target.closest('form, button, a') && !String(getSelection())) open(); };
+  b.append(parts ? button('open', el('span', 'title', s.title), open) : el('span', 'title', s.title));
   if (s.text) {
     const what = el(s.code ? 'code' : 'span', 'what', s.text);
     if (s.code) what.title = s.text.slice(0, 500);
@@ -169,9 +192,13 @@ function item(s) {
     else if (s.state === 'needs' && s.options.length) say.append(el('span', 'options', ...s.options.map(o => el('span', '', o))));
     b.append(say);
   }
+  const at = placeOf(s), repo = at ? el('span', 'repo', s.away ? `Now in ${at}` : at) : null, tree = s.tree ? el('span', 'tree', treeOf(s)) : null;
   const branch = s.branch ? el('span', 'branch', icon('branch'), el('span', '', s.branch)) : null;
+  if (repo) repo.title = s.repo ? s.repo.root : s.folder;
+  if (tree) tree.title = `Worktree: ${s.tree.root}`;
   if (branch) branch.title = s.branch;
-  b.append(el('span', 'meta', el('span', 'repo', s.repo ? s.repo.name : 'No folder'), branch));
+  if (repo || tree || branch) b.append(el('span', 'meta', repo, tree, branch));
+  if (links) b.append(links);
   if (s.replied) b.append(sentLine(s));
   if (s.hint) b.append(hintOf(s));
   const place = s.where === 'Terminal' ? 'terminal' : s.where === 'VS Code' ? 'code' : '';
@@ -191,7 +218,7 @@ function fill(ul, items, parts) {
     let node = p.node;
     if (!node) {
       const { since, lastAt, ...look } = p;
-      const print = JSON.stringify(look);
+      const print = JSON.stringify([look, placeOf(p)]);              // the same session has another card after "Change repo"
       let it = items.get(p.id);
       if (!it || it.print !== print) {
         const next = { ...item(p), print };
@@ -222,10 +249,11 @@ function slide(before) {
   }
 }
 
-const inRepo = s => !ui.repo || (s.repo && s.repo.key === ui.repo);
+/** When you follow all repos, the list on the Now page can show one of them. */
+const inRepo = s => !(data.repo && data.repo.all) || !ui.repo || (s.repo && s.repo.key === ui.repo);
 
 function draw(moved = false) {
-  if (!data) return;
+  if (!data || !setup.fits()) return;
   const board = $('board');
   if (board.classList.contains('loading')) {
     board.classList.remove('loading');
@@ -235,11 +263,12 @@ function draw(moved = false) {
   const asked = new Set(data.sessions.map(s => s.ask && s.ask.key));
   for (const key of boxes.keys()) if (!asked.has(key)) boxes.delete(key);
   const q = ui.find.trim().toLowerCase();
-  const match = s => !q || `${s.title} ${s.repo ? s.repo.name : ''} ${s.branch} ${s.text} ${s.folder} ${s.where}`.toLowerCase().includes(q);
-  const mine = data.sessions.filter(s => inRepo(s) && match(s));
+  const match = s => !q || `${s.title} ${placeOf(s)} ${treeOf(s)} ${s.branch} ${s.text} ${s.folder} ${s.where}`.toLowerCase().includes(q);
   const by = { needs: [], working: [], stuck: [], finished: [], quiet: [] };
+  const mine = data.sessions.filter(s => inRepo(s) && match(s));
   for (const s of mine) (by[s.state] || by.quiet).push(s);
-  const more = q ? 0 : Object.entries(data.moreFinished).reduce((n, [k, v]) => n + (!ui.repo || k === ui.repo ? v : 0), 0);
+  const filtered = !!(data.repo.all && ui.repo);
+  const more = q ? 0 : filtered ? (data.moreByRepo || {})[ui.repo] || 0 : data.moreFinished;
   const open = by.finished.filter(s => s.open), closed = by.finished.filter(s => !s.open);
 
   const kinds = { question: 0, permission: 0, plan: 0, error: 0, other: 0 };
@@ -288,8 +317,10 @@ function draw(moved = false) {
   if (shown) drawAsk(data.sessions.find(s => s.id === shown));
 
   const total = data.sessions.filter(s => s.open).length;
-  const [line, rest] = ui.repo ? [many(mine.filter(s => s.open).length, 'open session'), ' in this repo'] : [`${many(total, 'session')} open`, ' on this computer'];
-  if ($('summary').textContent !== line + rest) $('summary').replaceChildren(line, el('span', 'long', rest));
+  const shownOpen = filtered ? mine.filter(s => s.open).length : total;
+  const line = [el('b', '', data.repo.name), ` · ${shownOpen}`, el('span', 'long', shownOpen === 1 ? ' session' : ' sessions'), ' open'];
+  if ($('summary').textContent !== line.map(x => x.textContent || x).join('')) $('summary').replaceChildren(...line);
+  $('summary').title = data.repo.root || 'Every repo on this computer';
   const needs = data.sessions.filter(s => s.state === 'needs').length;
   document.title = needs ? `(${needs}) Claude Watch` : 'Claude Watch';
   const face = needs ? 'icon-needs.svg' : 'icon.svg';
@@ -297,17 +328,14 @@ function draw(moved = false) {
   drawRepos();
   drawExtras(by.quiet);
   drawUsage();
-  setText(foot.text, data.folders.length ? `Watching ${data.folders.join(' and ')}` : 'No Claude folder was found on this computer.');
-}
-
-function head(c, name, text) {
-  c[name] = c[name] || el('h3');
-  setText(c[name], text);
-  return c[name];
+  if (jira) jira.sessions();
 }
 
 let repoList = '';
+/** The list of repos on the Now page, only when you follow all of them. */
 function drawRepos() {
+  $('repo').hidden = !data.repo.all || (page !== 'now' && page !== '');
+  if (!data.repo.all) return;
   const repos = new Map();
   for (const s of data.sessions) if (s.repo) repos.set(s.repo.key, s.repo.name);
   if (ui.repo && !repos.has(ui.repo)) repos.set(ui.repo, ui.repo.split('/').pop());
@@ -317,6 +345,13 @@ function drawRepos() {
   repoList = print;
   $('repo').replaceChildren(...[['', 'All repos'], ...names].map(([k, n]) => { const o = el('option', '', n); o.value = k; return o; }));
   $('repo').value = ui.repo;
+}
+$('repo').onchange = () => { ui.repo = $('repo').value; save(); draw(true); };
+
+function head(c, name, text) {
+  c[name] = c[name] || el('h3');
+  setText(c[name], text);
+  return c[name];
 }
 
 const extra = { quietItems: new Map(), quiet: el('p'), list: el('ul'), robots: el('p') };
@@ -396,21 +431,34 @@ function alive(ok) {
   if (ok) { void live.offsetWidth; live.classList.add('tick'); }
 }
 
-let busy = false;
-async function refresh() {
-  if (busy) return;
-  busy = true;
+let mine = '', old = false;    // the files this page was made from, and whether the server has newer ones now
+/** After an update the server has a newer page than this one. It loads that one by itself, but never in the middle of a reply, of typing or of a window. */
+function renew() {
+  const at = document.activeElement, typing = document.hasFocus() && !!at && /^(INPUT|TEXTAREA)$/.test(at.tagName) && !/^(radio|checkbox)$/.test(at.type);
+  const begun = (!!data && (data.sessions || []).some(s => s.ask && (drafts.get(s.ask.key) || []).some(d => d.picks.length || d.text.trim()))) || (!!jira && jira.typed());
+  if (!typing && !begun && !document.querySelector('dialog[open]')) location.reload();
+}
+
+let asking = null;
+/** Asks for the news. While an answer is on its way, everybody waits for that one. */
+const refresh = () => (asking = asking || askState().finally(() => { asking = null; }));
+async function askState() {
   try {
     const r = await fetch(`api/state${ui.auto ? '?auto=1' : ''}`, { headers: tag ? { 'X-Have': tag } : {}, cache: 'no-store' });
     if (!r.ok) throw new Error(await r.text());
     clock = Number(r.headers.get('X-Now')) - Date.now();
-    const changed = r.status !== 204;
+    const page = r.headers.get('X-Page');
+    if (!mine) mine = page || '';
+    old = !!page && page !== mine;
+    const changed = r.status !== 204, before = data && data.repo && data.repo.key;
     if (changed) { data = await r.json(); tag = r.headers.get('X-Tag'); }
+    if ((data.repo && data.repo.key) !== before) first = true;          // another repo: what waits there already is not news
     lastSeen = Date.now();
     if (!notice) $('banner').hidden = true;
     alive(true);
     draw(changed);
     tell();
+    if (old) renew();
   } catch (e) {
     alive(false);
     if (Date.now() - lastSeen > 8000) {
@@ -421,7 +469,7 @@ async function refresh() {
         : `Not connected${lastSeen ? `. These numbers are from ${clockTime(lastSeen)}` : ''}. Is Claude Watch still running? Start it again with ${data && data.windows === false ? 'start.sh' : 'start.bat'}.`);
       $('banner').hidden = false;
     }
-  } finally { busy = false; }
+  }
 }
 
 // ---------------------------------------------------------------- alerts
@@ -438,7 +486,7 @@ function tell() {
   for (const s of waiting) told.add(alertKey(s));
   if (quiet || !fresh.length) return;
   if (!document.hidden) for (const s of fresh.slice(0, 3)) toast(s);
-  if (!ui.alerts) return;
+  if (ui.alerts !== true) return;                          // with push the message comes from the server, through sw.js
   if (fresh.length > 3) show(`${fresh.length} sessions need you`, fresh.map(s => s.title).join('\n'), null);
   else for (const s of fresh) show(s.state === 'stuck' ? `Possibly stuck: ${s.title}` : `Needs you: ${s.title}`, s.state === 'stuck' ? when(s) : `${reason(s)}: ${s.text}`, s.id);
 }
@@ -459,20 +507,133 @@ function toast(s) {
   box.append(t);
 }
 function drawAlerts() {
-  $('alerts').setAttribute('aria-pressed', String(ui.alerts));
+  $('alerts').setAttribute('aria-pressed', String(!!ui.alerts));
   setText($('alerts').querySelector('span'), ui.alerts ? 'Alerts on' : 'Alerts off');
 }
-$('alerts').onclick = async () => {
-  if (!ui.alerts) {
-    try {
-      if (await Notification.requestPermission() !== 'granted') return say('Your browser is blocking alerts. Click the icon left of the web address, allow notifications, and try again.');
-      show('Alerts are on', 'You will see a message like this when a session needs you.', null);
-    } catch { return say('This browser cannot show alerts. They work in Edge and Chrome on your computer.'); }
+
+// ui.alerts is false, true (a message of this browser, while this page is open) or 'push' (always: also when the page is closed).
+async function askPush(body) {
+  const r = await fetch('api/push', body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' } : { cache: 'no-store' });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+const APPLE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+let refused = false;                                       // did this address refuse sw.js? See tryWorker
+/** Why this browser cannot have push here, or '' when it can. */
+function noPush() {
+  if (!window.isSecureContext || refused) return `Not through this address. Push works through Tailscale: start ${data && data.windows === false ? 'phone.sh' : 'phone.bat'} on the computer and open the address that it shows.`;
+  if ('serviceWorker' in navigator && 'PushManager' in window && window.Notification) return '';
+  return APPLE ? 'First tap Share, then "Add to Home Screen". Open Claude Watch from there and come back here.' : 'This browser has no push.';
+}
+/** Starts sw.js, which shows the push messages. An address with a certificate that the browser does not trust refuses it: the port forward. Then push cannot work there. */
+async function tryWorker() {
+  if (!window.isSecureContext || !('serviceWorker' in navigator)) return null;
+  try { const reg = await navigator.serviceWorker.register('sw.js'); refused = false; return reg; } catch { refused = true; return null; }
+}
+const fromBase64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const toBase64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+/** The push address of this browser, or null. */
+async function myPush() {
+  if (noPush()) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+/** Turns push on for this browser: you allow it, sw.js starts, the browser gets a push address, and Claude Watch learns that address. */
+async function pushOn() {
+  if (await Notification.requestPermission() !== 'granted') throw new Error('Your browser is blocking alerts. Allow notifications for this page and try again.');
+  const reg = await tryWorker();
+  if (!reg) throw new Error(noPush() || 'This browser has no push.');
+  await navigator.serviceWorker.ready;
+  const { key } = await askPush({ start: true });
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && sub.options && sub.options.applicationServerKey && toBase64(sub.options.applicationServerKey) !== key) { await sub.unsubscribe(); sub = null; }     // it was for another Claude Watch
+  if (!sub) try { sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromBase64(key) }); } catch { throw new Error('This browser did not get a push address. It has no push, or it is offline. Chrome and Safari have push.'); }
+  try { await askPush({ add: sub.toJSON() }); } catch (e) { await sub.unsubscribe().catch(() => {}); throw e; }
+}
+async function pushOff() {
+  const sub = await myPush().catch(() => null);
+  if (!sub) return;
+  await askPush({ remove: sub.endpoint }).catch(() => {});
+  await sub.unsubscribe().catch(() => {});
+}
+/** want is false, true or 'push'. An error says in plain words why it did not work. */
+async function setAlerts(want) {
+  if (want === ui.alerts) return;
+  if (want === 'push') await pushOn();                     // the first push message is the test: "Push is on"
+  if (want === true) {
+    if (await Notification.requestPermission() !== 'granted') throw new Error('Your browser is blocking alerts. Click the icon left of the web address, allow notifications, and try again.');
+    try { show('Alerts are on', 'You will see a message like this when a session needs you.', null); } catch { throw new Error('This browser cannot show such messages.'); }
   }
-  ui.alerts = !ui.alerts;
+  if (ui.alerts === 'push') await pushOff();
+  ui.alerts = want;
   save();
   drawAlerts();
-};
+}
+let pushed = { devices: [], mine: '' };                    // the devices with push, only for the computer itself, and which of them this browser is
+let choosing = null;                                       // [the choice that is being set], while that takes its time: a new browser can need a minute for its first push address
+/** The window "Alerts": three choices, and on the computer the devices that have push. */
+function drawAlertSet(wrong = '') {
+  const on = !!ui.alerts, busy = !!choosing, shown = busy ? choosing[0] : ui.alerts, warn = el('p', 'p-warn', wrong);
+  warn.hidden = !wrong;
+  $('a-state').replaceChildren(el('span', 'state', el('i', `p-dot${on && !busy ? ' on' : ''}`), busy ? 'One moment…' : ui.alerts === 'push' ? 'On, always' : on ? 'On, while this page is open' : 'Off'));
+  /** Does it. Until it is done every choice waits, also when the window is drawn again or opened again. */
+  const during = (value, work) => {
+    choosing = [value];
+    drawAlertSet();
+    const done = wrong => { choosing = null; if ($('alertset').open) return wrong ? drawAlertSet(wrong) : openAlerts(); if (wrong) say(wrong, 'bad'); return undefined; };
+    work().then(() => done(''), e => done(e.message || 'That did not work.'));
+  };
+  const choice = (value, text, hint, off) => {
+    const radio = Object.assign(el('input'), { type: 'radio', name: 'alerts', checked: shown === value, disabled: busy || !!off });
+    radio.onchange = () => during(value, () => setAlerts(value));
+    return el('label', off ? 'pick off' : 'pick', radio, el('b', '', text), el('small', '', off || hint));
+  };
+  const devices = pushed.devices.map(d => {
+    const remove = button('p-btn', 'Remove', () => during(ui.alerts, () => (d.id === pushed.mine ? setAlerts(false) : askPush({ remove: d.id }))));
+    remove.disabled = busy;
+    return el('div', 'r-folder', el('div', '', el('b', '', d.id === pushed.mine ? `${d.name} (this one)` : d.name),
+      el('small', '', el('i', `p-dot${d.failed ? '' : ' on'}`), d.failed || (d.last ? `Last message ${clockTime(d.last)}` : `Since ${clockTime(d.added)}`))), remove);
+  });
+  $('a-body').replaceChildren(el('p', 'r-lead', 'Claude Watch tells you when a session needs you or looks stuck.'),
+    el('div', 'p-box', el('div', 'picks', choice(false, 'Off', 'Only the small card at the top of this page.'),
+      choice(true, 'While this page is open', 'A message of this browser. Nothing leaves your computer.', window.Notification ? '' : 'This browser cannot show such messages.'),
+      choice('push', 'Always, also when this page is closed', 'A push message. It goes through the push service of your browser (Google or Apple). It is encrypted, so they cannot read it.', noPush())), warn),
+    ...(devices.length ? [el('div', 'p-box', el('h3', '', 'Devices with push'), ...devices, el('small', '', 'Every device turned it on itself. Remove one that you lost.'))] : []));
+}
+async function openAlerts() {
+  if (!$('alertset').open) { drawAlertSet(); $('alertset').showModal(); }
+  await tryWorker();                                       // so that the third choice says at once when it cannot work here
+  try {
+    const sub = await myPush().catch(() => null), x = await askPush(sub ? { mine: sub.endpoint } : null);
+    pushed = { devices: x.devices || [], mine: x.mine || '' };
+  } catch { /* the choices work without the list */ }
+  if ($('alertset').open) drawAlertSet();
+}
+$('alerts').onclick = openAlerts;
+$('a-close').onclick = () => $('alertset').close();
+$('alertset').onclick = e => { if (e.target === $('alertset')) $('alertset').close(); };
+/** At the start: is push still on for this browser? The computer can have removed it, and Claude Watch can be a new one. */
+async function checkPush() {
+  if (ui.alerts !== 'push') return;
+  let on = false;
+  try {
+    const sub = await myPush();
+    if (sub) on = !!(await askPush({ mine: sub.endpoint })).mine;
+    if (sub && !on) await sub.unsubscribe().catch(() => {});
+  } catch { return; }                                      // not connected now: the next start asks again
+  if (on) return;
+  ui.alerts = false;
+  save();
+  drawAlerts();
+}
+// A click on a push message: sw.js tells the open page which session it was about, or opens the page with #s=<session>.
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { const id = e.data && e.data.open; if (typeof id === 'string' && id) openSession(id); });
+function openAlerted() {
+  const m = /^s=(.+)$/.exec(location.hash.slice(1));
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  try { openSession(decodeURIComponent(m[1])); } catch { /* not an address of ours */ }
+}
 let notice = 0;
 function say(text, kind = 'info') {
   clearTimeout(notice);
@@ -684,10 +845,132 @@ async function openReplies() {
 $('r-close').onclick = () => $('replyset').close();
 $('replyset').onclick = e => { if (e.target === $('replyset')) $('replyset').close(); };
 
-const foot = { text: el('span'), more: button('link', 'Reply settings', openReplies) };
-foot.more.hidden = true;                                   // until we know that this is the computer itself
-$('foot').append(foot.text, ' ', foot.more);
+const foot = { text: el('span'), more: button('link', 'Reply settings', openReplies), repo: button('link', 'Change repo', () => setup.open(true)) };
+foot.more.hidden = foot.repo.hidden = true;                // until we know that this is the computer itself
+$('foot').append(foot.text, ' ', foot.more, ' ', foot.repo);
 askReplies().then(() => { foot.more.hidden = false; }, () => {});
+
+// ---------------------------------------------------------------- which repo to follow
+
+const SOME = 6;
+/** The first start asks this, and "Change repo" asks it again. A phone cannot choose, it only says where to do that. */
+const setup = {
+  on: false, again: false, busy: false,
+  key: '',                 // the repo you clicked
+  all: 0, repos: [], history: null, print: '', next: 0,
+
+  /** Is there a repo to show? If not, the question takes the place of the page. */
+  fits() {
+    setText(foot.text, data.folders.length ? `Watching ${data.folders.join(' and ')}` : 'No Claude folder was found on this computer.');
+    foot.repo.hidden = !data.here;
+    if (!data.repo && !this.on) this.open(false);
+    else if (data.repo && this.on && !this.again && !this.busy) this.close();       // it was chosen in another window
+    return !!data.repo;
+  },
+  open(again) {
+    Object.assign(this, { on: true, again, key: again ? data.repo.key : '*', all: 0, history: null, print: '' });
+    document.body.classList.add('choosing');
+    $('setup').hidden = false;
+    $('u-form').hidden = !data.here;
+    $('u-cancel').hidden = !again;
+    $('u-bad').hidden = true;
+    $('u-folder').value = '';
+    $('u-folder').placeholder = data.windows ? 'D:\\projects\\shop' : '~/projects/shop';
+    $('u-list').replaceChildren(el('p', 'empty', 'Looking for your repos…'));
+    if (!data.here) {
+      setText($('u-title'), 'No repo is chosen yet');
+      setText($('u-lead'), 'Choose the repo on your computer first. Then your sessions show up here.');
+    }
+    if (!again) setText($('summary'), data.here ? 'Choose a repo to start' : 'Nothing to show yet');
+    scrollTo({ top: 0, behavior: 'instant' });
+    this.drawGo();
+    this.load();
+  },
+  close() {
+    this.on = false;
+    document.body.classList.remove('choosing');
+    $('setup').hidden = true;
+    openPage(location.hash.slice(1));
+  },
+  /** The list grows while the logs are read for the first time. A slow answer means that the reading is hard work, so then it asks less often. */
+  async load() {
+    if (!this.on || !data.here || this.busy) return;
+    const began = Date.now();
+    this.next = Infinity;
+    try {
+      const r = await fetch('api/repos', { cache: 'no-store' });
+      if (!r.ok) throw new Error(await r.text());
+      const { repos, history } = await r.json();
+      Object.assign(this, { repos, history });
+      this.draw();
+      this.next = Date.now() + (history.reading ? 5 * (Date.now() - began) : 20_000);
+    } catch { this.next = 0; /* the banner already says that there is no connection */ }
+  },
+  tick() { if (Date.now() >= this.next) this.load(); },
+  /** How many are on the page: a few, then all repos and the folders with repos, then also the other folders. Most of those were only used once. */
+  sizes() {
+    const all = this.repos.length, some = Math.min(SOME, all), repos = this.repos.filter(r => r.isRepo || r.repos).length;
+    return [some, repos, all].filter((n, i, a) => !i || (n > some && n > a[i - 1]));
+  },
+  draw() {
+    const h = this.history, sizes = this.sizes(), size = sizes[this.all] || sizes[0], next = sizes[this.all + 1], repos = this.repos.filter(r => r.isRepo || r.repos).length;
+    const list = this.repos.filter((r, i) => i < size || r.key === this.key).map(r => {
+      const t = r.last ? span(now() - r.last) : '';
+      return { ...r, last: t === 'under 1 min' ? 'Just now' : t ? `${t} ago` : '' };
+    });
+    $('u-reading').hidden = !h.reading;
+    if (h.reading) setText($('u-reading'), `Still reading your Claude logs for the first time: ${h.part}% done. More repos can show up here.`);
+    const print = JSON.stringify([list, h.reading]);
+    if (print === this.print) return;
+    this.print = print;
+    const had = $('u-list').contains(document.activeElement) ? document.activeElement.value : null;
+    const everything = Object.assign(el('input'), { type: 'radio', name: 'repo', value: '*', checked: this.key === '*' });
+    everything.onchange = () => { this.key = '*'; $('u-folder').value = ''; $('u-bad').hidden = true; this.drawGo(); };
+    $('u-list').replaceChildren(el('label', 'pick all', everything, el('b', '', 'All repos'), el('span', '', ''), el('small', '', 'Every Claude session on this computer'), el('small', '', '')), ...list.map(r => {
+      const input = Object.assign(el('input'), { type: 'radio', name: 'repo', value: r.key, checked: r.key === this.key });
+      input.onchange = () => { this.key = r.key; $('u-folder').value = ''; $('u-bad').hidden = true; this.drawGo(); };
+      const kind = r.repos ? `${r.isRepo ? 'repo' : 'folder'} with ${many(r.repos, 'repo')}` : r.isRepo ? '' : 'folder, not a repo';
+      return el('label', 'pick', input, el('b', '', r.name), el('span', '', many(r.sessions, 'session')), el('small', '', kind ? `${r.root} · ${kind}` : r.root), el('small', '', r.last));
+    }));
+    if (had === '*') everything.focus({ preventScroll: true });
+    if (!list.length) $('u-list').append(el('p', 'empty', h.reading ? 'No repo found yet.' : 'No Claude session was found on this computer yet. Start Claude in your repo, or type its folder here.'));
+    setText($('u-own'), list.length ? 'Or type a folder' : 'Folder of your repo');
+    if (had !== null) for (const i of $('u-list').querySelectorAll('input')) if (i.value === had) i.focus({ preventScroll: true });
+    $('u-all').hidden = sizes.length < 2;
+    setText($('u-all'), !next ? 'Show fewer' : size === repos ? `Show ${many(next - repos, 'folder that is', 'folders that are')} not ${next - repos === 1 ? 'a repo' : 'repos'}` : `Show all ${next}${this.repos.slice(0, next).every(r => r.isRepo) ? ' repos' : ''}`);
+    this.drawGo();
+  },
+  drawGo() {
+    const typed = $('u-folder').value.trim(), r = this.key === '*' ? { name: 'all repos' } : this.repos.find(x => x.key === this.key), same = this.again && this.key === data.repo.key;
+    if (typed) for (const i of $('u-list').querySelectorAll('input')) i.checked = false;
+    setText($('u-go'), this.busy ? 'One moment…' : typed ? 'Follow this folder' : r ? `Follow ${r.name}` : 'Follow');
+    $('u-go').disabled = this.busy || !(typed || (r && !same));
+  },
+  async send() {
+    const folder = $('u-folder').value.trim(), body = folder ? { folder } : { key: this.key };
+    $('u-bad').hidden = this.busy = true;
+    this.drawGo();
+    try {
+      const r = await fetch('api/repo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store' });
+      if (!r.ok) throw new Error(await r.text());
+      const { repo } = await r.json();
+      await asking;                                        // an answer that was on its way is about the old repo
+      tag = '';
+      await refresh();
+      $('report').classList.add('old');
+      if (data.repo && data.repo.key === repo.key) this.close();
+    } catch (e) {
+      setText($('u-bad'), e instanceof TypeError ? 'Not connected. Is Claude Watch still running?' : e.message);
+      $('u-bad').hidden = false;
+    }
+    this.busy = false;
+    this.drawGo();
+  },
+};
+$('u-form').onsubmit = e => { e.preventDefault(); if (!$('u-go').disabled) setup.send(); };
+$('u-folder').oninput = () => { setup.key = ''; $('u-bad').hidden = true; setup.drawGo(); };
+$('u-all').onclick = () => { setup.all = (setup.all + 1) % setup.sizes().length; setup.draw(); };
+$('u-cancel').onclick = () => setup.close();
 
 // ---------------------------------------------------------------- one session
 
@@ -756,7 +1039,8 @@ async function openSession(id) {
     }
     facts.append(el('dt', '', k), dd);
   };
-  fact('Repo', s.repo && s.repo.name);
+  fact(s.repo && s.repo.isRepo && !s.away ? 'Repo' : 'Now in', placeOf(s));
+  fact('Worktree', treeOf(s));
   fact('Branch', s.branch);
   fact('Folder', s.folder, true);
   fact('Where', s.where);
@@ -764,7 +1048,7 @@ async function openSession(id) {
   fact('Opened', s.startedAt ? clockTime(s.startedAt) : '');
   const body = $('s-body'), loading = el('h3', '', 'Loading…');
   const part = (title, at, node) => [el('h3', '', title, at ? el('small', '', clockTime(at)) : null), node];
-  const top = [facts];
+  const top = [facts, linksOf(s)].filter(Boolean);
   if (s.state === 'needs' && s.why !== 'error') {
     askPart.print = '';
     drawAsk(s);
@@ -823,7 +1107,7 @@ async function loadReport() {
     const r = await fetch(`api/report?range=${range}${auto ? '&auto=1' : ''}`, { cache: 'no-store' });
     if (!r.ok) throw new Error(await r.text());
     const next = await r.json();
-    if (range !== ui.range || auto !== ui.auto) return;
+    if (range !== ui.range || auto !== ui.auto || !data || !data.repo || next.repo !== data.repo.key) return;
     report = next;
     drawReport();
   } catch { /* the banner already says that there is no connection */ }
@@ -844,7 +1128,7 @@ const ROWS = 12;
 $('rows').onclick = () => { ui.rows = !ui.rows; drawReport(); };
 
 const COLUMNS = [
-  ['Repo', '', 'name'], ['Trend', '', ''], ['Needs you', 'needs', 'needs'], ['Working', 'working', 'working'], ['Stuck', 'stuck', 'stuck'], ['Finished', 'finished', 'finished'],
+  ['Worktree', '', 'name'], ['Trend', '', ''], ['Needs you', 'needs', 'needs'], ['Working', 'working', 'working'], ['Stuck', 'stuck', 'stuck'], ['Finished', 'finished', 'finished'],
   ['Sessions', '', 'sessions'], ['Working time', '', 'ms', 'Time'], ['Tokens', '', 'tokens'], ['Estimated cost', '', 'cost', 'Est. cost'],
 ];
 
@@ -860,12 +1144,15 @@ function spark(values) {
 }
 
 function drawReport() {
+  $('report').classList.remove('old');
   const t = report.total, h = report.history;
   const order = ['today', '7d', '30d', 'all'];
   const part = h.reading && order.indexOf(h.ready) <= order.indexOf(report.range) && h.ready !== 'all';
-  $('reading').hidden = !part && !h.error;
-  setText(readText, h.error ? `History has stopped: ${h.error}` : `Still reading your logs for the first time: ${h.part}% done. These numbers will go up until it is finished.`);
-  readBar.style.width = h.error ? '0' : `${h.part}%`;
+  const sorting = !part && typeof h.sorting === 'number';
+  $('reading').hidden = !part && !sorting && !h.error;
+  setText(readText, h.error ? `History has stopped: ${h.error}` : sorting ? `Looking for worktrees in your older logs, only this once: ${h.sorting}% done. Until then their work is in the line "Main folder". The total is complete.`
+    : `Still reading your logs for the first time: ${h.part}% done. These numbers will go up until it is finished.`);
+  readBar.style.width = h.error ? '0' : `${sorting ? h.sorting : h.part}%`;
 
   tile('sessions', [t.sessions.toLocaleString('en')], report.autoRuns.included ? 'With automatic runs' : 'Opened by you');
   tile('ms', hours(t.ms), 'All sessions added up');
@@ -877,7 +1164,7 @@ function drawReport() {
   const line = (r, sum) => {
     const name = el('td', '', r.name);
     name.title = r.root;
-    if (!sum && !r.isRepo) name.append(el('small', '', 'folder, not a repo'));
+    if (report.many && !sum && (r.away || !r.isRepo)) name.append(el('small', '', r.away ? `outside ${data.repo.name}` : 'folder, not a repo'));
     const trend = el('td', 'spark', sum ? null : spark(r.series.ms));
     const n = (v, i) => { const c = el('td', v ? '' : 'zero', i === 2 && v ? el('mark', '', String(v)) : v.toLocaleString('en')); c.dataset.label = COLUMNS[i][0]; return c; };
     const text = (v, i, key, tip) => {
@@ -890,7 +1177,8 @@ function drawReport() {
     const detail = `New input ${tokens(r.tin)}, saved to cache ${tokens(r.w5 + r.w1)}, read from cache ${tokens(r.read)}, output ${tokens(r.out)}`;
     return el('tr', '', name, trend, n(r.needs, 2), n(r.working, 3), n(r.stuck, 4), n(r.finished, 5), n(r.sessions, 6), text(hours(r.ms).join(' '), 7, 'ms'), text(tokens(r.tokens), 8, 'tokens', detail), text(money(r.cost), 9, 'cost'));
   };
-  const headRow = el('tr', '', ...COLUMNS.map(([label, state, key]) => {
+  const headRow = el('tr', '', ...COLUMNS.map(([name, state, key]) => {
+    const label = key === 'name' && report.many ? 'Repo' : name;
     const th = el('th', key ? '' : 'spark');
     th.scope = 'col';
     if (state) { const i = el('i'); i.style.setProperty('--c', `var(--${state})`); th.append(i); }
@@ -903,15 +1191,15 @@ function drawReport() {
   const rows = [...report.rows].sort((a, b) => (k === 'name' ? a.name.localeCompare(b.name) : a[k] - b[k]) * dir || b.cost - a.cost || b.ms - a.ms);
   const some = ui.rows ? rows : rows.slice(0, ROWS);
   $('table').replaceChildren(el('thead', '', headRow), el('tbody', '', ...some.map(r => line(r))), el('tfoot', '', line({ ...t, name: 'Total', root: '' }, true)));
+  $('table').parentElement.hidden = report.rows.length < 2;           // one line would only repeat the total
   $('rows').hidden = report.rows.length <= ROWS;
-  setText($('rows'), ui.rows ? 'Show fewer' : `Show all ${report.rows.length} repos and folders`);
-  if (!report.rows.length) $('table').tBodies[0].append(el('tr', '', el('td', '', 'Nothing in this period.')));
+  setText($('rows'), ui.rows ? 'Show fewer' : `Show all ${report.rows.length} ${report.many ? 'repos and folders' : 'worktrees'}`);
 
   const a = report.autoRuns;
   const notes = [
     el('p', '', el('strong', '', 'The cost is an estimate, not your real bill.'), ` It is what these tokens would cost at Anthropic's API list prices, checked on ${report.pricesChecked}. If you have a Claude plan, you pay the plan's price instead.`),
-    el('p', '', 'Needs you, Working and Stuck show this moment. The other columns are for the period you chose. A session that worked in two repos is in both lines, but only once in the total. Click a column name to sort by it.'),
   ];
+  if (report.rows.length > 1) notes.push(el('p', '', `Needs you, Working and Stuck show this moment. The other columns are for the period you chose. A session that worked in two ${report.many ? 'repos' : 'worktrees'} is in both lines, but only once in the total. Click a column name to sort by it.`));
   if (a.sessions) {
     notes.splice(1, 0, el('p', '', `${many(a.sessions, 'automatic run')}, started by scripts and not by you, ${a.sessions === 1 ? 'is' : 'are'} ${a.included ? 'included' : 'not included'}: ${tokens(a.tokens)} tokens, about ${money(a.cost)}. `,
       button('link', a.included ? 'Leave them out' : 'Include them', () => setAuto(!ui.auto))));
@@ -990,17 +1278,16 @@ function drawChart() {
 
 // ---------------------------------------------------------------- videos
 // An MP4 is uploaded to Claude Watch on this computer. There video.js cuts it into pictures and speech (Whisper, here) and your own
-// Claude Code reads every picture and puts everything into one report. A Google Drive link is only checked for now: downloading
-// from Drive is not switched on.
+// Claude Code reads every picture and puts everything into one report. A Google Drive link (shared as "Anyone with the link") is
+// downloaded by Claude Watch itself (drive.js, 2026-12-31) and then goes on like an upload.
 
 const VSTEP = { upload: 'Upload', prepare: 'Frames & speech', look: 'Claude reads frames', combine: 'Report' };
-const VSTATE = { uploading: 'Uploading', queued: 'Waiting', running: 'Working', done: 'Done', error: 'Problem', stopped: 'Stopped' };
+const VSTATE = { downloading: 'Downloading', uploading: 'Uploading', queued: 'Waiting', running: 'Working', done: 'Done', error: 'Problem', stopped: 'Stopped' };
 let vpick = null;                        // the file chosen now, before "Process video"
 let vmode = 'file';
 let vserver = [];                        // the jobs Claude Watch has
 let vroot = '';                          // the folder where Claude Watch keeps them
 const vsending = [];                     // uploads on their way: { key, name, info, sent, total, error }
-const vdrive = [];                       // checked Drive links: { key, id, link }
 
 function bytes(n) {
   const u = ['B', 'KB', 'MB', 'GB'];
@@ -1020,7 +1307,7 @@ function driveLink(text) {
   if (!t) return { problem: '' };
   let u;
   try { u = new URL(t); } catch { return { problem: 'That is not a link. Paste the whole address, starting with https://' }; }
-  if (!/^(drive|docs)\.google\.com$/.test(u.hostname)) return { problem: 'That is not a Google Drive link.' };
+  if (!/^(drive|docs|drive\.usercontent)\.google\.com$/.test(u.hostname)) return { problem: 'That is not a Google Drive link.' };
   if (/\/folders\//.test(u.pathname)) return { problem: 'That is a folder. Share the video file itself, not the folder.' };
   const id = (/\/file\/d\/([\w-]{20,})/.exec(u.pathname) || [])[1] || (/^[\w-]{20,}$/.test(u.searchParams.get('id') || '') ? u.searchParams.get('id') : '');
   return id ? { id, url: t } : { problem: 'No video found in this link. In Drive use Share → Copy link on the video.' };
@@ -1097,11 +1384,22 @@ function vAdd() {
   } else {
     const d = driveLink($('vlink').value);
     if (!d.id) return;
-    vdrive.unshift({ key: `d${Date.now()}`, id: d.id, link: d.url });
-    $('vlink').value = '';
-    vReady();
+    vDrive(d.url);
   }
   vDraw();
+}
+
+/** Hands a Drive link to Claude Watch, which downloads the video itself. */
+async function vDrive(link) {
+  $('vprocess').disabled = true;
+  try {
+    const r = await fetch('api/videos/drive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ link }) });
+    if (!r.ok) { vError((await r.text()) || 'Claude Watch did not take the link.'); vReady(); return; }
+    $('vlink').value = '';
+    vError('');
+  } catch { vError('Claude Watch did not answer. Is it still running?'); }
+  vReady();
+  loadVideos();
 }
 
 async function loadVideos() {
@@ -1137,7 +1435,7 @@ function vSteps(j) {
   const at = j.steps.indexOf(j.step);
   return el('ol', 'vsteps', ...j.steps.map((s, i) => {
     const done = j.state === 'done' || i < at;
-    const now = !done && i === at && (j.state === 'running' || j.state === 'uploading');
+    const now = !done && i === at && (j.state === 'running' || j.state === 'uploading' || j.state === 'downloading');
     return el('li', done ? 'done' : now ? 'next' : j.state === 'error' && i === at ? 'bad' : '', VSTEP[s] || s);
   }));
 }
@@ -1159,28 +1457,27 @@ function vDraw() {
       remove: u.error ? vRemove(`Remove ${u.name}`, () => { vsending.splice(vsending.indexOf(u), 1); vDraw(); }) : null,
     }));
   }
-  for (const d of vdrive) {
-    rows.push(vRow({
-      kind: 'drive', name: 'Google Drive video', sub: `File id ${d.id}`, note: 'Downloading from Google Drive is not switched on yet. Download the video and upload the MP4 instead.',
-      state: 'Not on yet', remove: vRemove('Remove this link', () => { vdrive.splice(vdrive.indexOf(d), 1); vDraw(); }),
-    }));
-  }
   for (const j of vserver) {
     const facts = [bytes(j.size), clockLen(j.duration), j.frames ? many(j.frames, 'picture') : '', j.segments ? many(j.segments, 'spoken part') : '', j.speakers ? many(j.speakers, 'speaker') : ''].filter(Boolean).join(' · ');
     const actions = el('div', 'vactions');
     if (j.state === 'done') actions.append(button('vbtn small', 'View report', () => openVideo(j, 'md')), button('vlinkbtn', 'Transcript', () => openVideo(j, 'txt')), button('vlinkbtn', 'Data (JSON)', () => openVideo(j, 'json')));
     if (j.state === 'done') actions.append(j.published ? el('span', 'vsent', `In Kafa brain: call #${j.published.call}`) : button('vbtn small vsendbtn', 'Review and send to Kafa brain', () => openSend(j)));
-    if (j.state !== 'error') actions.append(button('vlinkbtn', 'Play recording', () => openVideo(j, 'mp4')));
+    if (j.state === 'error' && j.drive && j.resumable) actions.append(button('vbtn small', 'Try again', async () => {
+      await fetch('api/videos/retry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: j.id }) });
+      loadVideos();
+    }));
+    if (j.state !== 'error' && j.state !== 'downloading') actions.append(button('vlinkbtn', 'Play recording', () => openVideo(j, 'mp4')));
     actions.append(vWhere(j));
     rows.push(vRow({
-      kind: 'file', name: j.title || j.name, sub: j.title ? `${j.name} · ${facts}` : facts, steps: vSteps(j),
-      pct: j.state === 'running' && j.total ? (j.done / j.total) * 100 : null,
-      note: j.state === 'running' ? j.note : j.state === 'queued' ? 'Waiting for the video before it to finish' : '',
+      kind: j.drive ? 'drive' : 'file', name: j.title || j.name, sub: j.title ? `${j.name} · ${facts}` : facts, steps: vSteps(j),
+      pct: (j.state === 'running' || j.state === 'downloading') && j.total ? (j.done / j.total) * 100 : null,
+      note: j.state === 'downloading' ? `Downloading from Google Drive: ${bytes(j.done || 0)}${j.total ? ` of ${bytes(j.total)}` : ''}`
+        : j.state === 'running' ? j.note : j.state === 'queued' ? 'Waiting for the video before it to finish' : '',
       problem: j.state === 'error' ? j.message : '',
-      state: VSTATE[j.state] || j.state, stateCls: { running: 'busy', done: 'ok', error: 'bad' }[j.state],
+      state: VSTATE[j.state] || j.state, stateCls: { running: 'busy', downloading: 'busy', done: 'ok', error: 'bad' }[j.state],
       actions,
       remove: vRemove(`Remove ${j.name}`, async () => {
-        if (j.state === 'running' && !confirm(`Stop working on “${j.name}” and take it off the list?`)) return;
+        if ((j.state === 'running' || j.state === 'downloading') && !confirm(`Stop working on “${j.name}” and take it off the list?`)) return;
         await fetch('api/videos/hide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: j.id }) });
         loadVideos();
       }),
@@ -1348,11 +1645,12 @@ vDraw();
 
 // ---------------------------------------------------------------- start
 
-const PAGES = ['now', 'report', 'videos', 'chat'];
+const PAGES = ['now', 'report', 'videos', 'chat', 'jira', 'tools'];
+let page = '';             // the tab that shows now: one of PAGES
 // ---------------------------------------------------------------- the Chat tab (chat.js): your own Claude answers from the Kafa brain
 
 const chat = { list: [], me: null, id: null, data: null, timer: 0, sending: false, error: '', retry: '', blocked: false, drawn: '' };
-const EXAMPLES = ['What storage does the client want on the Pro plan?', 'Show my tickets', 'What did the client decide in the last call?'];
+const EXAMPLES = ['What did the client decide in the last call?', 'Who is working on which ticket?', 'What did the team finish this week?', 'Show my tickets'];
 
 /** A small Markdown reader for answers: paragraphs, headings, lists, tables, code, bold. Text only (textContent), never HTML. */
 function mdInline(text) {
@@ -1527,31 +1825,37 @@ $('c-q').oninput = cCount;
 $('c-stop').onclick = async () => { if (chat.id) try { await cPost('api/chat/stop', { id: chat.id }); } catch { /* it ended already */ } await chatOne(); cDraw(); cPoll(); };
 $('c-new').onclick = () => { chat.id = null; chat.data = null; chat.error = ''; chat.drawn = ''; cDraw(); $('c-q').focus(); };
 
+/** Shows a tab. The name comes from the address: "", "report", "videos", "chat", "jira" or "jira=SHOP-12" for one ticket, "tools". */
 function openPage(name) {
-  const page = PAGES.includes(name) ? name : 'now';
+  const next = /^jira(=|$)/.test(name) ? 'jira' : PAGES.includes(name) ? name : 'now', was = page;
+  page = next;
   const show = () => {
-    for (const p of PAGES) {
-      $(p).hidden = p !== page;
-      $(`tab-${p}`).setAttribute('aria-current', p === page ? 'page' : 'false');
-    }
-    $('repo').hidden = page !== 'now';
-    $('findbox').hidden = page !== 'now';
+    for (const p of PAGES) { $(p).hidden = p !== next; $(`tab-${p}`).setAttribute('aria-current', p === next ? 'page' : 'false'); }
+    $('repo').hidden = next !== 'now' || !(data && data.repo && data.repo.all);
+    $('findbox').hidden = next !== 'now';
   };
-  if (document.startViewTransition && motionOk() && $(page).hidden) document.startViewTransition(show); else show();
-  if (page === 'report') loadReport();
-  if (page === 'videos') loadVideos();
-  if (page === 'chat') loadChat();
+  // A calm change from one tab to the other. Not at the first start: there is nothing to change from, and a phone still finds its size then. And not below a ticket that opens at the same moment.
+  if (document.startViewTransition && motionOk() && was && $(next).hidden && !/^jira=/.test(name)) document.startViewTransition(show).ready.catch(() => { /* the browser left the motion out: the tab shows all the same */ }); else show();
+  if (next === 'report') loadReport();
+  if (jira) jira.open(next === 'jira', next === 'jira' ? name.slice(5) : '', was);
+  if (next === 'tools') setTimeout(() => { tools.next = 0; lookTools(); });        // a moment later: at the start of the page this runs before the lines of that tab
+  if (next === 'videos') loadVideos();
+  if (next === 'chat') loadChat();
 }
 $('tab-now').onclick = () => { location.hash = ''; };
 $('tab-report').onclick = () => { location.hash = 'report'; };
 $('tab-videos').onclick = () => { location.hash = 'videos'; };
 $('tab-chat').onclick = () => { location.hash = 'chat'; };
+$('tab-jira').onclick = () => { location.hash = 'jira'; };
+$('tab-tools').onclick = () => { location.hash = 'tools'; };
 window.onhashchange = () => openPage(location.hash.slice(1));
-$('repo').onchange = () => { ui.repo = $('repo').value; save(); draw(true); };
 $('find').oninput = () => { ui.find = $('find').value; draw(true); };
 document.addEventListener('keydown', e => {
-  if ($('session').open || $('phone').open || $('replyset').open || $('vreport').open || $('vsend').open) return;           // Escape closes them by itself
+  if ($('session').open || $('phone').open || $('replyset').open || $('vreport').open || $('vsend').open || $('connset').open || $('alertset').open || $('ticket').open) return;           // Escape closes them by itself
+  if (setup.on) { if (e.key === 'Escape' && setup.again && !setup.busy) setup.close(); return; }
   const typing = /^(?:INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (page === 'jira') { if (jira) jira.key(e, typing); return; }
+  if (page === 'tools') { if (e.key === '/' && !typing) { e.preventDefault(); tools.find.focus(); } return; }                  // that tab has its own search box
   if (e.key === '/' && !typing && !$('findbox').hidden) { e.preventDefault(); $('find').focus(); }
   if (e.key === 'Escape') {
     if (ui.find) { $('find').value = ''; ui.find = ''; draw(true); } else if (ui.only) { ui.only = ''; draw(true); }
@@ -1563,15 +1867,159 @@ $('totop').onclick = () => scrollTo({ top: 0, behavior: 'smooth' });
 
 if (ui.alerts && !(window.Notification && Notification.permission === 'granted')) ui.alerts = false;
 drawAlerts();
+checkPush();
 drawTheme();
 openPage(location.hash.slice(1));
 refresh();
 let ticks = 0;
 new Worker('ticker.js').onmessage = () => {
-  if (document.hidden && !ui.alerts) return;
+  if (document.hidden && ui.alerts !== true) return;
   refresh();
+  setup.tick();
+  if (jira) jira.tick();
   // The report is read again every 15 seconds, or less often for the long periods, which take the server longer.
   if (!$('videos').hidden && !document.hidden) loadVideos();
   if (!$('report').hidden && !document.hidden && ++ticks % ({ today: 5, '7d': 10 }[ui.range] || 20) === 0) loadReport();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
+// ---------------------------------------------------------------- the connectors of this computer
+
+const COMES_FROM = { 'claude.ai': 'claude.ai', plugin: 'plugin', user: 'added in Claude Code', repo: 'from a repo' };
+const NOT_CONNECTED = { auth: 'Sign-in needed', pending: 'Still starting', off: 'Turned off', old: 'Not used for a while', unused: 'Not used yet', unknown: 'Not known yet' };
+const FAILED = {
+  CONNECTION_CLOSED: 'it closed the connection', CONNECT_TIMEOUT: 'no answer in time', TOOLS_LIST_FAILED: 'it gave no list of its tools',
+  ENOTFOUND: 'its address was not found', ECONNREFUSED: 'nothing answers at its address', ENOENT: 'its program was not found', 401: 'no access (401)', 403: 'no access (403)',
+};
+const failedText = code => (FAILED[code] ? `Failed: ${FAILED[code]}` : /^5\d\d$/.test(code) ? `Failed: the service has a problem (${code})` : code ? `Failed (${code})` : 'Failed');
+const conns = { value: null, tag: '', next: 0, asked: 0, print: '' };
+
+/** One line for the numbers. The lists are in the window behind it. */
+function drawConns() {
+  const { state, at, connected = [], other = [], builtIn = [] } = conns.value;
+  const dot = (on, text) => el('span', '', el('i', `p-dot${on ? ' on' : ''}`), text);
+  const line = { reading: [el('span', '', 'Looking…')], none: [el('span', '', 'None found')], unknown: [dot(false, `${other.length} installed, not known yet if connected`)] }[state]
+    || [dot(true, `${connected.length} connected`), dot(false, `${other.length} installed, not connected`)];
+  const age = at ? span(now() - at) : '';
+  setText($('c-lead'), state === 'reading' ? 'Looking at what Claude wrote about them…' : state === 'none' ? 'No connectors were found. You can add some at claude.ai/customize/connectors.'
+    : state === 'unknown' ? 'Claude has not said yet which ones are connected. Use Claude Code once, then look here again. Some older versions never say it.'
+      : `As Claude last saw them, ${age === 'under 1 min' ? 'just now' : `${age} ago`}.`);
+  const rows = list => list.map(r => [r.name, r.why === 'failed' ? failedText(r.code) : NOT_CONNECTED[r.why] || '', r.from.map(f => COMES_FROM[f]).join(', '), r.at ? `seen ${span(now() - r.at)} ago` : '']);
+  const lists = [rows(connected), rows(other)], print = JSON.stringify([state, lists, builtIn]);
+  if (print === conns.print) return;
+  conns.print = print;
+
+  $('conns').replaceChildren(el('b', '', icon('plug'), 'Connectors'), ...line, state === 'reading' ? '' : el('span', 'go', 'Show'));
+  $('conns').hidden = false;
+  $('c-state').replaceChildren(el('span', 'state', ...line.slice(0, 1).map(x => x.cloneNode(true))));
+  const listOf = (name, list, empty, hint) => [el('h3', '', `${name} (${list.length})`), hint ? el('p', 'c-hint', hint) : null,
+    list.length ? el('ul', 'c-list', ...list.map(([what, why, from, seen]) => el('li', '', el('b', '', what),
+      el('small', '', why ? el('span', why.startsWith('Failed') ? 'failed' : 'why', why) : null, why && from ? ' · ' : '', from, seen ? ` · ${seen}` : '')))) : el('p', 'c-hint', empty)];
+  const more = el('details', 'c-more', el('summary', '', `Built into Claude, or only for one session (${builtIn.length})`), el('p', '', builtIn.join(', ')));
+  more.open = !!$('c-body').querySelector('details[open]');
+  $('c-body').replaceChildren(...(state === 'reading' || state === 'none' ? [] : [
+    ...(state === 'unknown' ? [] : listOf('Connected', lists[0], 'None right now.')),
+    ...listOf(state === 'unknown' ? 'Installed' : 'Installed, not connected', lists[1], 'None. Everything that is installed is connected.',
+      other.length ? 'To connect one, type /mcp in Claude Code. For those from claude.ai, open claude.ai/customize/connectors.' : ''),
+  ].filter(Boolean)), ...(builtIn.length ? [more] : []));
+}
+async function askConns() {
+  conns.next = Infinity;
+  try {
+    const r = await fetch('api/connectors', { headers: conns.tag ? { 'X-Have': conns.tag } : {}, cache: 'no-store' });
+    if (!r.ok) throw new Error(await r.text());
+    if (r.status !== 204) { conns.value = await r.json(); conns.tag = r.headers.get('X-Tag'); }
+    drawConns();
+    if (page === 'tools') drawTools();
+  } catch { /* the banner already says that there is no connection */ }
+  // The first answer is what was known the last time. The new one is ready a few seconds later.
+  conns.next = Date.now() + (++conns.asked < 4 || !conns.value || conns.value.state === 'reading' ? 2500 : 15_000);
+}
+$('conns').onclick = () => { drawConns(); $('connset').showModal(); $('connset').scrollTop = 0; conns.next = 0; };
+$('c-close').onclick = () => $('connset').close();
+$('connset').onclick = e => { if (e.target === $('connset')) $('connset').close(); };
+// ---------------------------------------------------------------- the tab "Connectors & skills"
+
+const tools = { value: null, range: 'all', text: '', open: '', uses: null, next: 0, seq: 0, find: Object.assign(el('input'), { type: 'search', placeholder: 'Find a skill', autocomplete: 'off' }), pick: el('select') };
+tools.find.setAttribute('aria-label', 'Find a skill. Press / to jump here');
+tools.pick.setAttribute('aria-label', 'Which time');
+tools.pick.append(...[['today', 'Today'], ['7', '7 days'], ['30', '30 days'], ['all', 'All']].map(([value, text]) => Object.assign(el('option', '', text), { value })));
+tools.pick.value = 'all';
+$('x-bar').append(el('span', 'jsel', tools.pick), el('label', 'find', icon('find'), tools.find));
+tools.find.oninput = () => { tools.text = tools.find.value; drawTools(); };
+tools.pick.onchange = () => { tools.range = tools.pick.value; tools.uses = null; tools.next = 0; lookTools(); };
+/** Two parts in this tab: the connectors, or the skills. The buttons say how many there are. */
+function showPart(part) {
+  tools.part = part === 'skills' ? 'skills' : 'conns';
+  for (const p of ['conns', 'skills']) { $(`x-part-${p}`).hidden = p !== tools.part; $(`x-go-${p}`).setAttribute('aria-pressed', String(p === tools.part)); }
+  try { sessionStorage.setItem('claude-watch-part', tools.part); } catch { /* a private window */ }
+}
+$('x-go-conns').onclick = () => showPart('conns');
+$('x-go-skills').onclick = () => showPart('skills');
+try { showPart(sessionStorage.getItem('claude-watch-part')); } catch { showPart('conns'); }
+const times = n => `${n} time${n === 1 ? '' : 's'}`;
+
+/** The tab: the same connector lists as the window, and every skill with how often it was used. A click on a skill shows when and where. */
+function drawTools() {
+  if (conns.value) {
+    setText($('x-clead'), $('c-lead').textContent);
+    $('x-conns').replaceChildren(...[...$('c-body').childNodes].map(n => n.cloneNode(true)));
+  } else setText($('x-clead'), 'Looking…');
+  const c = conns.value, v = tools.value;
+  setText($('x-go-conns'), c && Array.isArray(c.connected) && c.state !== 'reading' ? `Connectors · ${c.connected.length} connected` : 'Connectors');
+  setText($('x-go-skills'), v && v.state === 'ready' ? `Skills · ${v.used} used` : 'Skills');
+  if (!v) { setText($('x-slead'), 'Looking…'); return; }
+  const p = v.progress, total = v.skills.reduce((sum, s) => sum + s.claude + s.you, 0);
+  setText($('x-slead'), v.state === 'reading' ? `Looking through the logs of Claude for the first time${p && p.all ? `: ${p.done} of ${p.all}` : ''}. This can take a few minutes…`
+    : `${v.used} of ${v.skills.length} skills were used, ${times(total)} together. From the logs of Claude on this computer; Claude removes old logs, so earlier uses can be missing.`);
+  const find = tools.text.trim().toLowerCase(), shown = v.skills.filter(s => !find || s.name.toLowerCase().includes(find));
+  const used = shown.filter(s => s.claude + s.you), never = shown.filter(s => !(s.claude + s.you));
+  const row = s => {
+    const open = tools.open === s.name, b = el('button', 'xrow', el('b', '', s.name), el('span', 'xnum', String(s.claude + s.you)),
+      el('small', '', `Claude chose it ${times(s.claude)} · you typed it ${times(s.you)}${s.runs ? ` · ${s.runs} in automatic runs` : ''}${s.last ? ` · last ${span(now() - s.last)} ago` : ''}`));
+    b.type = 'button';
+    b.setAttribute('aria-expanded', String(open));
+    b.onclick = () => { tools.open = open ? '' : s.name; tools.uses = null; drawTools(); if (!open) askUses(); };
+    return el('li', open ? 'open' : '', b, open ? usesOf(s) : null);
+  };
+  const more = el('details', 'c-more', el('summary', '', `Not used ${tools.range === 'all' ? 'yet' : 'in this time'} (${never.length})`), el('p', '', never.map(s => s.name).join(', ')));
+  more.open = !!$('x-skills').querySelector('details[open]') || (!!find && !used.length);
+  $('x-skills').replaceChildren(used.length ? el('ul', 'xlist', ...used.map(row)) : el('p', 'c-hint', v.state === 'reading' ? '' : find ? 'No used skill has this name.' : 'No skill was used in this time.'), ...(never.length ? [more] : []));
+}
+/** When and where one skill was used. A use in a session that is on the tab Now opens that session. */
+function usesOf(s) {
+  const u = tools.uses && tools.uses.name === s.name ? tools.uses : null;
+  if (!u) return el('p', 'c-hint', 'Looking…');
+  const line = x => {
+    const known = !!data && (data.sessions || []).some(q => q.id === x.sid), day = new Date(x.at);
+    const open = known ? button('p-btn', 'Open session', () => openSession(x.sid)) : null;
+    return el('li', '', el('b', '', day.toLocaleString([], { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })),
+      el('span', '', [x.repo || 'Unknown folder', x.tree].filter(Boolean).join(' · ')), el('small', '', `${x.by === 'you' ? 'You typed it' : 'Claude chose it'}${x.auto ? ' · automatic run' : ''}`), open);
+  };
+  return el('div', 'xuses', el('ul', '', ...u.uses.map(line)), u.total > u.uses.length ? el('p', 'c-hint', `The newest ${u.uses.length} of ${u.total}.`) : null);
+}
+async function askUses() {
+  const name = tools.open, n = ++tools.seq;
+  if (!name) return;
+  try {
+    const r = await fetch(`api/skills?range=${encodeURIComponent(tools.range)}&name=${encodeURIComponent(name)}`, { cache: 'no-store' });
+    if (!r.ok || n !== tools.seq) return;
+    tools.uses = await r.json();
+    drawTools();
+  } catch { /* the banner already says that there is no connection */ }
+}
+async function askTools() {
+  tools.next = Infinity;
+  try {
+    const r = await fetch(`api/skills?range=${encodeURIComponent(tools.range)}`, { cache: 'no-store' });
+    if (r.ok) { const before = tools.value && JSON.stringify(tools.value.skills); tools.value = await r.json(); if (tools.open && before !== JSON.stringify(tools.value.skills)) askUses(); }
+    drawTools();
+  } catch { /* the banner already says that there is no connection */ }
+  tools.next = Date.now() + (!tools.value || tools.value.state === 'reading' ? 2000 : 20_000);
+}
+const lookTools = () => { if (page === 'tools' && !document.hidden && !document.body.classList.contains('choosing') && Date.now() >= tools.next) askTools(); };
+
+const lookConns = () => { if (!document.hidden && !document.body.classList.contains('choosing') && Date.now() >= conns.next) askConns(); };
+refresh().then(() => { lookConns(); openAlerted(); });     // together with the first answer about the sessions
+setInterval(lookConns, 1000);
+setInterval(lookTools, 1000);

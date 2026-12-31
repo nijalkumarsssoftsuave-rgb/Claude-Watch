@@ -114,6 +114,25 @@ test('what you answer in Claude itself lets the hook go', async () => {
   assert.deepEqual(await early.answer, {});
 });
 
+test('a session of another repo does not wait for a reply here', async () => {
+  const mine = new Map([['aaaaaaaa-1', true], ['bbbbbbbb-2', false]]), { r, ask } = setUp({ mine: id => mine.get(id) });
+  const a = ask(waits('aaaaaaaa-1')), b = ask(waits('bbbbbbbb-2')), c = ask(...window_('cccccccc-3', ASK)), d = ask(waits('dddddddd-4'));
+  assert.deepEqual(await b.answer, {}, 'at once');
+  r.tick();
+  await sleep(5);
+  assert.deepEqual([a.value, c.value, d.value], [undefined, undefined, undefined], 'of the last two it is not known yet where they work');
+  mine.set('cccccccc-3', false);
+  r.tick();
+  assert.deepEqual(await c.answer, {}, 'as soon as it is known');
+  await sleep(80);
+  r.tick();
+  assert.deepEqual(await d.answer, {}, 'nobody knows it, so it does not wait for hours');
+  assert.equal(a.value, undefined);
+  mine.set('aaaaaaaa-1', false);                                                    // you follow another repo now
+  r.tick();
+  assert.deepEqual(await a.answer, {});
+});
+
 test('a menu that you open does not end the question under it', async () => {
   const { r, sessions, ask } = setUp();
   const got = ask(waits('aaaaaaaa-1'));
