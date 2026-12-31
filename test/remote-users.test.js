@@ -17,8 +17,9 @@ const listen = server => new Promise(r => server.listen(0, HOST, () => r(server.
 async function colleague(t) {
   const asked = [];
   const app = {
+    repo: { key: 'r1', name: 'shop' },
     replies: { phone: true },                       // this colleague lets their own phone reply
-    state: () => ({ sessions: [{ id: 's1', title: 'Fix login', ask: { key: 'k' }, hint: 'setup' }] }),
+    state: () => ({ sessions: [{ id: 's1', title: 'Fix login', ask: { key: 'k' }, hint: 'setup', ticket: 'SHOP-1' }] }),
     session: id => (id === 's1' ? { id, ask: { key: 'k' }, request: { text: 'hi' } } : null),
     report: async range => ({ range }),
     csv: async () => 'Repo,Cost\r\n',
@@ -29,7 +30,7 @@ async function colleague(t) {
   await remote.set(true);
   t.after(() => remote.close());
   const fetchFn = (url, init) => (url.startsWith(LINK) ? fetch(`http://${HOST}:${remote.port}${url.slice(LINK.length)}`, init) : Promise.reject(new Error('no tunnel')));
-  return { remote, fetchFn, asked, code: () => remote.newCode().code };
+  return { app, remote, fetchFn, asked, code: () => remote.newCode().code };
 }
 
 test('only ngrok https links are taken', () => {
@@ -71,7 +72,9 @@ test('relay only reads, takes the reply box away, and reuses an answer for a whi
   assert.equal(JSON.parse((await users.relay(user.id, 'session', '?id=s1')).body).ask, undefined);
   assert.equal((await users.relay(user.id, 'session', '?id=gone')).status, 404);
   assert.match((await users.relay(user.id, 'report.csv', '?range=today')).body, /^Repo,Cost/);
-  for (const name of ['reply', 'remote', 'videos', 'chat', 'pair', '../login.html']) await assert.rejects(users.relay(user.id, name), e => e.status === 403);
+  c.app.repo = null;
+  await assert.rejects(users.relay(user.id, 'report'), e => e.status === 409 && /No repo is chosen/.test(e.message));
+  for (const name of ['reply', 'remote', 'videos', 'chat', 'jira', 'connectors', 'skills', 'push', 'repos', 'users', 'pair', '../login.html']) await assert.rejects(users.relay(user.id, name), e => e.status === 403);
 });
 
 test('the server: only this computer, /u/<id>/ is the page of that user, and nothing can be changed there', async t => {

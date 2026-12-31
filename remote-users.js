@@ -183,6 +183,7 @@ class RemoteUsers {
     const tag = r.headers.get('x-tag') || '', ahead = (Number(r.headers.get('x-now')) || this.now()) - this.now();
     if (r.status === 204 && had) { Object.assign(had, { at: this.now(), ahead }); return give(had); }
     if (r.status === 404 && name === 'session') return { status: 404, type: 'text/plain; charset=utf-8', body: 'This session is not on the dashboard any more.', now: this.now() + ahead };
+    if (r.status === 409) throw bad('No repo is chosen on their computer yet.', 409);
     // Only the kinds of answers Claude Watch gives, so that a strange server behind a link cannot put a page here.
     const type = (/^(?:application\/json|text\/csv)\b/.exec(r.headers.get('content-type') || '') || [])[0];
     if (r.status !== 200 || !type) throw problem('not-claude-watch');
