@@ -394,7 +394,7 @@ function drawUsage() {
       limits: a.limits.map(l => {
         const over = l.resets > 0 && l.resets <= t;       // a new period began after the numbers were saved
         const day = l.resets ? new Date(l.resets).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }).replace(/\s(?=[ap]m$)/i, '\u00a0') : '';
-        return { name: l.name, percent: over ? null : l.percent, reset: over ? 'Has reset since then' : day ? `Resets ${day}` : '' };
+        return { name: l.name, percent: over ? null : l.percent, reset: over ? 'Has reset since then' : day ? `Resets ${day}` : '', models: over ? [] : l.models || [] };
       }),
     };
   });
@@ -404,13 +404,86 @@ function drawUsage() {
   $('usage').hidden = !cards.length;
   $('usage').replaceChildren(...cards.map(c => {
     const limits = el('div', 'limits', ...c.limits.map(l => {
-      const fill = el('i'), bar = el('div', 'meter', fill), p = l.percent;
-      fill.style.width = `${Math.min(100, p || 0)}%`;
-      return el('div', `limit${p >= 90 ? ' full' : p >= 75 ? ' high' : ''}`, el('div', 'limit-head', el('span', '', l.name), el('b', '', p === null ? '–' : `${p}%`)), bar, el('small', '', l.reset));
+      const p = l.percent, parts = l.models.filter(m => m.percent);
+      // One piece of the bar per model (its share of the used part), each lighter than the one before. Without a split, one piece.
+      const fills = parts.length ? parts.map((m, i) => { const f = el('i'); f.style.width = `${(Math.min(100, p) * m.percent) / 100}%`; f.style.opacity = SHADES[Math.min(i, 3)]; return f; })
+        : [el('i')];
+      if (!parts.length) fills[0].style.width = `${Math.min(100, p || 0)}%`;
+      // One row per model: its share of what was used of this limit, so the rows add up to 100%.
+      const who = l.models.length ? el('div', 'models', ...l.models.map((m, i) => {
+        const dot = el('i', 'dot');
+        dot.style.opacity = m.percent ? SHADES[Math.min(i, 3)] : SHADES[3];
+        return el('div', 'model', el('span', '', dot, m.model),
+          el('span', '', el('span', 'tok', `${tokens(m.tokens || 0)} tokens`), el('b', '', m.percent === null ? '–' : m.percent ? `${m.percent}%` : '<1%')));
+      })) : null;
+      if (who) who.title = 'Share of this limit by model: an estimate from the Claude logs on this computer. Use on claude.ai or another computer is not in it.';
+      return el('div', `limit${p >= 90 ? ' full' : p >= 75 ? ' high' : ''}`, el('div', 'limit-head', el('span', '', l.name), el('b', '', p === null ? '–' : `${p}%`)), el('div', 'meter', ...fills), el('small', '', l.reset), who);
     }));
     return el('section', 'account', el('header', '', el('h2', '', c.name), el('span', c.old ? 'old' : '', c.note)), c.limits.length ? limits : null);
   }));
 }
+const SHADES = [1, 0.6, 0.38, 0.24];
+
+/** This computer's CPU and RAM on the Statics tab (/api/system): the numbers now and a line each for the last 30 minutes, both 0–100%. */
+const SPAN = 30 * MIN, LIVE = 'Live, every 5 s · last 30 minutes';
+let sys = null;
+const sysUi = (() => {
+  const plot = svg('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  for (const y of [0, 50, 100]) plot.append(svg('line', { x1: 0, x2: 1000, y1: y, y2: y, class: 'grid' }));
+  const lines = { cpu: svg('polyline', { class: 'cpu' }), ram: svg('polyline', { class: 'ram' }) };
+  const cross = svg('line', { y1: 0, y2: 100, class: 'cross' });
+  plot.append(lines.cpu, lines.ram, cross);
+  // Each number looks like a limit of the usage card above: name and percent, a bar, a small line under it (a detail left, the 30-minute
+  // average and peak right, under the percent).
+  const stat = (cls, name) => {
+    const v = el('b', '', '–'), sub = el('span'), span = el('span'), fill = el('i');
+    return { v, sub, span, fill, box: el('div', `limit ${cls}`, el('div', 'limit-head', el('span', '', el('i', 'dot'), name), v), el('div', 'meter', fill), el('small', 'sys-sub', sub, span)) };
+  };
+  const cpu = stat('cpu', 'CPU'), ram = stat('ram', 'RAM'), note = el('span', '', LIVE);
+  const area = el('div', 'sys-plot', plot, el('span', 'y y100', '100%'), el('span', 'y y50', '50%'), el('span', 'y y0', '0%'));
+  $('system').append(el('header', '', el('h2', '', 'System usage'), note),
+    el('div', 'sys-body', el('div', 'sys-stats', cpu.box, ram.box), el('div', 'sys-chart', area, el('div', 'sys-x', el('span', '', '30 min ago'), el('span', '', 'now')))));
+  return { lines, cross, cpu, ram, note, area, end: 0 };
+})();
+const sysX = t => (((t - (sysUi.end - SPAN)) / SPAN) * 1000).toFixed(1);
+const gb = n => (n / 2 ** 30).toFixed(1);
+const pct = v => (v === null ? '–' : `${Math.round(v)}%`);
+
+async function loadSystem() {
+  try {
+    const r = await fetch('api/system', { cache: 'no-store' });
+    if (r.ok) { sys = await r.json(); drawSystem(); }
+  } catch { /* the banner already says when the server is gone */ }
+}
+
+function drawSystem() {
+  const list = sys ? sys.samples : [], last = list[list.length - 1];
+  $('system').hidden = !last;
+  if (!last) return;
+  sysUi.end = last.t;
+  for (const k of ['cpu', 'ram']) {
+    const known = list.filter(s => s[k] !== null);       // a system that tells no CPU times gives null: "–", and no line
+    sysUi.lines[k].setAttribute('points', known.map(s => `${sysX(s.t)},${(100 - s[k]).toFixed(1)}`).join(' '));
+    setText(sysUi[k].v, pct(last[k]));
+    sysUi[k].fill.style.width = `${Math.min(100, last[k] || 0)}%`;
+    const avg = known.reduce((n, s) => n + s[k], 0) / known.length, peak = Math.max(...known.map(s => s[k]));
+    setText(sysUi[k].span, known.length ? `Avg ${Math.round(avg)}% · Peak ${Math.round(peak)}%` : '');
+  }
+  setText(sysUi.cpu.sub, sys.cores ? many(sys.cores, 'core') : '');
+  setText(sysUi.ram.sub, `${gb((sys.total * last.ram) / 100)} of ${gb(sys.total)} GB in use`);      // the same reading as the percent
+}
+
+// Pointing at the chart shows that moment's numbers in the card's header.
+sysUi.area.onpointermove = e => {
+  if (!sys || !sys.samples.length) return;
+  const r = sysUi.area.getBoundingClientRect(), t = sysUi.end - SPAN + ((e.clientX - r.left) / r.width) * SPAN;
+  const s = sys.samples.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a));
+  sysUi.cross.setAttribute('x1', sysX(s.t));
+  sysUi.cross.setAttribute('x2', sysX(s.t));
+  sysUi.cross.style.display = 'block';
+  setText(sysUi.note, `${new Date(s.t).toLocaleTimeString('en-GB')} · CPU ${pct(s.cpu)} · RAM ${pct(s.ram)}`);
+};
+sysUi.area.onpointerleave = () => { sysUi.cross.style.display = 'none'; setText(sysUi.note, LIVE); };
 
 function setAuto(on) {
   ui.auto = on;
@@ -1836,7 +1909,7 @@ function openPage(name) {
   };
   // A calm change from one tab to the other. Not at the first start: there is nothing to change from, and a phone still finds its size then. And not below a ticket that opens at the same moment.
   if (document.startViewTransition && motionOk() && was && $(next).hidden && !/^jira=/.test(name)) document.startViewTransition(show).ready.catch(() => { /* the browser left the motion out: the tab shows all the same */ }); else show();
-  if (next === 'report') loadReport();
+  if (next === 'report') { loadReport(); loadSystem(); }
   if (jira) jira.open(next === 'jira', next === 'jira' ? name.slice(5) : '', was);
   if (next === 'tools') setTimeout(() => { tools.next = 0; lookTools(); });        // a moment later: at the start of the page this runs before the lines of that tab
   if (next === 'videos') loadVideos();
@@ -1879,6 +1952,7 @@ new Worker('ticker.js').onmessage = () => {
   if (jira) jira.tick();
   // The report is read again every 15 seconds, or less often for the long periods, which take the server longer.
   if (!$('videos').hidden && !document.hidden) loadVideos();
+  if (!$('report').hidden && !document.hidden) loadSystem();      // CPU and RAM: every 3 seconds while you look
   if (!$('report').hidden && !document.hidden && ++ticks % ({ today: 5, '7d': 10 }[ui.range] || 20) === 0) loadReport();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

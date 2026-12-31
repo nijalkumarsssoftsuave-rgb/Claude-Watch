@@ -51,7 +51,7 @@
       </div>
       <nav class="tabs" aria-label="Pages">
         <button type="button" id="tab-now" aria-current="page">Now</button>
-        <button type="button" id="tab-report">Report</button>
+        <button type="button" id="tab-report">Statics</button>
         <button type="button" id="tab-videos">Videos</button>
         <button type="button" id="tab-chat">Chat</button>
         <button type="button" id="tab-jira">Jira</button>
@@ -87,13 +87,14 @@
     </section>
 
     <section id="now" aria-label="Now">
-      <div id="usage" class="usage" role="group" aria-label="Claude usage" hidden></div>
       <button type="button" id="conns" class="conns" aria-haspopup="dialog" hidden></button>
       <div id="board" class="board loading"></div>
       <div id="extras" class="extras"></div>
     </section>
 
-    <section id="report" aria-label="Report" hidden>
+    <section id="report" aria-label="Statics" hidden>
+      <div id="usage" class="usage" role="group" aria-label="Claude usage" hidden></div>
+      <section id="system" class="account system" aria-label="System usage" hidden></section>
       <div class="bar">
         <div id="ranges" class="ranges" role="group" aria-label="Period"></div>
         <a id="csv" class="tool" href="api/report.csv" download><svg><use href="#i-down"/></svg><span>Download CSV</span></a>

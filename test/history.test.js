@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const core = require('../core.js');
 const prices = require('../prices.js');
-const { History, toCsv, inOrder, rangeStart, dayOf, startWorker } = require('../history.js');
+const { History, toCsv, inOrder, rangeStart, dayOf, startWorker, splitPercent } = require('../history.js');
 const { repoFree, tempDir, write, place, you, claude, result, lines, repo, worktree, logPath, snapshot } = require('./helpers.js');
 
 const MIN = 60_000, HOUR = 60 * MIN;
@@ -478,4 +478,25 @@ test('All repos: a line for each repo, worktrees under their main repo, also del
   });
   const rows = Object.fromEntries(s.report('all', { repo: { key: '*', name: 'All repos', root: '', many: true, all: true } }).rows.map(r => [r.name, r.out]));
   assert.deepEqual(rows, { shop: 11_111, blog: 8 });
+});
+
+test('a plan limit split by model: only its window, a copied message once, scripts too, and the same after filling an old history', t => {
+  const opus = (at, id) => turn(at, id, { output_tokens: K });                                         // $0.02
+  const sonnet = (at, id) => turn(at, id, { output_tokens: K }, { entrypoint: 'sdk-ts' }).map(e => (e.message ? { ...e, message: { ...e.message, model: 'claude-sonnet-5-6' } } : e));   // $0.01
+  const s = setup(t, { 'a.jsonl': [...opus(NOON - 6 * HOUR, 'm0'), ...opus(NOON, 'm1')], 'b.jsonl': opus(NOON, 'm1'), 'c.jsonl': sonnet(NOON + 10 * MIN, 'm2') });
+  const split = () => splitPercent(s.history.models([s.folder], NOON + HOUR - 5 * HOUR, NOON + HOUR), 45);
+  assert.deepEqual(split(), [{ model: 'Opus 5.6', tokens: K, percent: 30 }, { model: 'Sonnet 5.6', tokens: K, percent: 15 }]);
+  assert.deepEqual(s.history.models([path.join(s.dir, 'other')], 0, NOON + HOUR), [], 'another account folder sees none of it');
+  assert.deepEqual(splitPercent([{ model: 'claude-opus-5-6', cost: 1 }, { model: 'claude-haiku-5-5', cost: 1 }, { model: 'claude-future-9', cost: null }], 45),
+    [{ model: 'Opus 5.6', tokens: 0, percent: 23 }, { model: 'Haiku 5.5', tokens: 0, percent: 22 }, { model: 'Future 9', tokens: 0, percent: null }], 'the parts add up; no price, no part');
+
+  // A history from before the slots table: filled once from what was read, and what comes after is added by reading, not twice.
+  const total = s.report().total;
+  s.history.db.exec('DELETE FROM slots');
+  fs.appendFileSync(path.join(s.folder, 'projects', 'p', 'a.jsonl'), lines(opus(NOON + 20 * MIN, 'm3')));
+  s.history.transaction(() => s.history.fillSlots(core.listLogs([s.folder]), 0));
+  assert.deepEqual(split(), [{ model: 'Opus 5.6', tokens: K, percent: 30 }, { model: 'Sonnet 5.6', tokens: K, percent: 15 }]);
+  s.read();
+  assert.deepEqual(split(), [{ model: 'Opus 5.6', tokens: 2 * K, percent: 36 }, { model: 'Sonnet 5.6', tokens: K, percent: 9 }]);
+  assert.equal(s.report().total.out, total.out + K, 'the report counts as before');
 });

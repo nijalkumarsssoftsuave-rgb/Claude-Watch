@@ -268,13 +268,47 @@ main > section { animation: fade .22s var(--ease); }
 .account header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; color: var(--ink-3); font-size: 12.5px; }
 .account h2 { margin: 0; font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
 .account .old { color: var(--needs-ink); }
-.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px 20px; margin-top: 8px; }
+.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 20px; margin-top: 8px; }
 .limit-head { display: flex; justify-content: space-between; gap: 8px; font-size: 13.5px; }
 .limit small { color: var(--ink-3); font-size: 12px; }
-.meter { height: 6px; margin: 4px 0 3px; border-radius: 3px; background: var(--tint-2); overflow: hidden; }
-.meter i { display: block; height: 100%; border-radius: 3px; background: var(--working); }
-.limit.high .meter i { background: var(--needs); }
-.limit.full .meter i { background: var(--stuck); }
+.meter { display: flex; height: 6px; margin: 4px 0 3px; border-radius: 3px; background: var(--tint-2); overflow: hidden; }
+.meter i { display: block; flex: none; height: 100%; border-radius: 0; background: var(--working); }
+.meter i:last-child { border-radius: 0 3px 3px 0; }
+.limit.high .meter i, .limit.high .dot { background: var(--needs); }
+.limit.full .meter i, .limit.full .dot { background: var(--stuck); }
+.limit .models { display: grid; gap: 3px; margin-top: 8px; color: var(--ink-2); font-size: 12.5px; }
+.models .model { display: flex; justify-content: space-between; gap: 8px; white-space: nowrap; }
+.models .tok { margin-right: 10px; color: var(--ink-3); }
+.models b { display: inline-block; min-width: 3.2em; text-align: right; font-weight: 600; }
+.models .dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--working); }
+
+/* ---------- system usage: CPU and RAM (the numbers use the .limit look of the usage card) ---------- */
+#report { scroll-margin-top: 100vh; }      /* #report in the address must not scroll past the cards at the top */
+.system { --cpu: var(--working); --ram: light-dark(#f47230, #e76624); margin-bottom: 18px; }
+/* The two bars in one row over the full width, the chart in its own row below. */
+.sys-body { display: grid; gap: 18px; margin-top: 8px; }
+.sys-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 32px; }
+.limit .sys-sub { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
+.sys-sub span + span { margin-left: auto; }        /* average and peak stay under the percent, also when the line wraps */
+.system .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; }
+.system .cpu .dot, .system .cpu .meter i { background: var(--cpu); }
+.system .ram .dot, .system .ram .meter i { background: var(--ram); }
+.sys-plot { position: relative; height: 140px; margin-left: 38px; cursor: crosshair; }
+.sys-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.sys-plot polyline { fill: none; stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.sys-plot .cpu { stroke: var(--cpu); }
+.sys-plot .ram { stroke: var(--ram); }
+.sys-plot .grid { stroke: var(--line-soft); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.sys-plot .cross { display: none; stroke: var(--ink-3); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.sys-plot .y { position: absolute; left: -38px; width: 32px; text-align: right; transform: translateY(-50%); color: var(--ink-4); font-size: 11px; }
+.sys-plot .y100 { top: 0; }
+.sys-plot .y50 { top: 50%; }
+.sys-plot .y0 { top: 100%; }
+.sys-x { display: flex; justify-content: space-between; margin: 6px 0 0 38px; color: var(--ink-4); font-size: 11px; }
+@media (max-width: 900px) {
+  .sys-stats { gap: 10px 20px; }
+  .sys-plot { height: 110px; }
+}
 
 .extras { display: grid; gap: 10px; margin-top: 26px; justify-items: start; color: var(--ink-2); font-size: 14.5px; }
 .extras p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
@@ -510,7 +544,6 @@ tfoot td { border-top: 2px solid var(--line); font-weight: 700; background: var(
   main { padding: 6px 16px 20px; }
   .banner { margin: 0 16px 14px; }
   footer { padding: 0 16px calc(24px + env(safe-area-inset-bottom)); }
-  .usage { order: 1; margin: 22px 0 0; }
   .extras { order: 2; }
   .list { scroll-margin-top: 12px; }
   .board .count { padding: 12px 15px 13px; border-radius: 18px; transform: none; }

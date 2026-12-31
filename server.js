@@ -41,6 +41,17 @@ const CHANGES = new Set(['/api/repo', '/api/remote', '/api/replies', '/api/hook'
   '/api/videos/upload', '/api/videos/drive', '/api/videos/retry', '/api/videos/hide', '/api/videos/open', '/api/videos/publish', '/api/chat/ask', '/api/chat/stop', '/api/chat/hide']);
 const ALSO_PHONE = new Set(['/api/reply', '/api/push', '/api/jira/ask', '/api/jira/work']);      // what a phone may send too: a reply and a question or a start for a ticket when you allowed it, and its own push address
 
+/**
+ * macOS: the bytes available at once, from the output of `vm_stat`: free, speculative and inactive pages (cache that macOS gives back when
+ * a program needs it), as Windows and Linux count "available". null when the output is not understood.
+ */
+function vmStatAvailable(text) {
+  const size = Number((/page size of (\d+) bytes/.exec(text) || [])[1]);
+  const pages = name => Number((new RegExp(`^Pages ${name}:\\s+(\\d+)\\.?\\s*$`, 'm').exec(text) || [])[1]);
+  const n = pages('free') + pages('speculative') + pages('inactive');
+  return size > 0 && Number.isFinite(n) ? n * size : null;
+}
+
 /** 'local' for this computer, 'phone' for Tailscale, and null for any other name: that request is refused. */
 function hostKind(host) {
   const h = String(host || '').toLowerCase().replace(/:\d{1,5}$/, '');
@@ -172,6 +183,7 @@ function createHandler(app, { owner = tailscaleOwner, kind: kindOf = req => (sam
         if (!body) return undefined;
         try { return sendJson(req, res, { repo: await app.choose(body) }); } catch (e) { return no(req, res, 409, e.message); }
       }
+      if (name === '/api/system') return sendJson(req, res, app.system());       // this computer's CPU and RAM, also with no repo chosen
       if (name === '/api/report' || name === '/api/report.csv') {
         if (!app.repo) return no(req, res, 409, 'Choose a repo first.');
         const range = query.get('range');
@@ -399,7 +411,7 @@ function createHandler(app, { owner = tailscaleOwner, kind: kindOf = req => (sam
 /** Collects the data for the pages: only about what you follow (see follow.js). The history thread reads the logs of all repos, so another choice shows its past at once. */
 function createApp({ dataDir, folders, history: watchHistory = true, findFolders, askUsage }) {
   const core = require('./core.js');
-  const { History, startWorker, toCsv, inOrder } = require('./history.js');
+  const { History, startWorker, toCsv, inOrder, splitPercent } = require('./history.js');
   const { Follow, belongsTo } = require('./follow.js');
   const dbFile = path.join(dataDir, 'history.db');
   const history = new History(dbFile);
@@ -484,6 +496,41 @@ function createApp({ dataDir, folders, history: watchHistory = true, findFolders
     };
   };
   const newest = list => list.sort((a, b) => b.since - a.since);
+
+  // The share of each model in what was used of the session and weekly limits (adding up to 100), from this computer's logs. Asked at most every 30 s.
+  const WINDOW = { session: 5 * 3600_000, five_hour: 5 * 3600_000, weekly_all: 7 * 86_400_000, seven_day: 7 * 86_400_000 };
+  const splits = new Map();
+  const split = (dirs, l, now) => {
+    const long = WINDOW[l.kind];
+    if (!long || !dirs.length || !(l.resets > now)) return undefined;
+    const key = `${dirs.join('\n')} ${l.kind} ${l.resets}`, hit = splits.get(key);
+    if (hit && now - hit.at < 30_000) return hit.value;
+    for (const [k, v] of splits) if (now - v.at >= 30_000) splits.delete(k);
+    const value = splitPercent(history.models(dirs, l.resets - long, l.resets), 100);
+    if (value.length) splits.set(key, { at: now, value });       // nothing yet (history still reading): ask again next time
+    return value;
+  };
+  // This computer's CPU and RAM, every 5 s, the last 30 minutes in memory only. CPU is the busy share of all cores since the sample before.
+  const os = require('node:os');
+  const cpuTimes = () => os.cpus().reduce((t, c) => { const v = c.times; t.idle += v.idle; t.all += v.user + v.nice + v.sys + v.idle + v.irq; return t; }, { idle: 0, all: 0 });
+  const samples = [];
+  let lastCpu = cpuTimes(), macAvailable = null;
+  // RAM in use = total minus what is available at once. Windows and Linux (MemAvailable) give that; on a Mac os.freemem() counts only
+  // completely free pages, so there vm_stat is asked (its answer is used from the next sample on).
+  const available = () => (process.platform === 'darwin' && macAvailable !== null ? macAvailable : os.freemem());
+  const sample = () => {
+    if (process.platform === 'darwin') execFile('vm_stat', { timeout: 3000 }, (err, out) => { if (!err) macAvailable = vmStatAvailable(out); });
+    const cpu = cpuTimes(), all = cpu.all - lastCpu.all, idle = cpu.idle - lastCpu.idle, total = os.totalmem();
+    lastCpu = cpu;
+    samples.push({ t: Date.now(), cpu: all > 0 ? Math.round(1000 * (1 - idle / all)) / 10 : null,      // null: this system tells no CPU times
+      ram: Math.round((1000 * Math.max(0, total - available())) / total) / 10 });
+    while (samples[0].t < Date.now() - 30 * 60_000) samples.shift();      // by age: after the computer slept, old readings would still be there
+  };
+  const sampler = setInterval(sample, 5000);
+  sampler.unref();
+  setTimeout(sample, 1000).unref();      // the first numbers soon after the start
+
+  const withModels = (list, now = Date.now()) => list.map(({ dirs, ...a }) => ({ ...a, limits: a.limits.map(l => ({ ...l, models: split(dirs, l, now) })) }));
 
   return {
     open: () => collect().open,
@@ -590,7 +637,7 @@ function createApp({ dataDir, folders, history: watchHistory = true, findFolders
         moreFinished: auto ? robots.length - extra.length : 0,
         ...(follow.repo.all && auto ? { moreByRepo: robots.slice(extra.length).reduce((n, r) => ({ ...n, [r.repo || '']: (n[r.repo || ''] || 0) + 1 }), {}) } : {}),
         autoToday: robots.length + open.filter(s => s.auto).length,
-        usage: usage.list(live.folders),
+        usage: withModels(usage.list(live.folders)),
       };
     },
     session(id, who) {
@@ -623,7 +670,8 @@ function createApp({ dataDir, folders, history: watchHistory = true, findFolders
       } catch (e) { reports.delete(key); throw e; }
     },
     async csv(range, auto) { return toCsv(await this.report(range, auto)); },
-    async close() { if (worker) await worker.terminate(); history.close(); },
+    system: () => ({ cores: os.cpus().length, total: os.totalmem(), samples }),
+    async close() { clearInterval(sampler); if (worker) await worker.terminate(); history.close(); },
   };
 }
 
@@ -732,7 +780,7 @@ function main() {
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(0));
 }
 
-module.exports = { createApp, createHandler, hostKind, alertOf, deviceName, PORT, HOST, HEADERS };
+module.exports = { createApp, createHandler, hostKind, alertOf, deviceName, vmStatAvailable, PORT, HOST, HEADERS };
 if (require.main === module) {
   try { require('node:sqlite'); } catch {
     console.error('\n  Claude Watch needs a newer Node.js (22.13 or later). Get it from https://nodejs.org\n');
