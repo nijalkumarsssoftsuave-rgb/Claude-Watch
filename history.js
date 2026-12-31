@@ -45,7 +45,10 @@ CREATE TABLE IF NOT EXISTS trees(day TEXT NOT NULL, sid TEXT NOT NULL, repo TEXT
   w5 INTEGER NOT NULL, w1 INTEGER NOT NULL, read INTEGER NOT NULL, out INTEGER NOT NULL, web INTEGER NOT NULL,
   PRIMARY KEY(day, sid, repo, model, tree)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS steps(file INTEGER NOT NULL, at INTEGER NOT NULL, tree TEXT NOT NULL, PRIMARY KEY(file, at)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS slots(slot INTEGER NOT NULL, folder TEXT NOT NULL, model TEXT NOT NULL, tin INTEGER NOT NULL, w5 INTEGER NOT NULL,
+  w1 INTEGER NOT NULL, read INTEGER NOT NULL, out INTEGER NOT NULL, web INTEGER NOT NULL, PRIMARY KEY(slot, folder, model)) WITHOUT ROWID;
 `;
+const SLOT = 10 * core.MIN;           // slots: tokens per 10 minutes, per Claude folder and model, for the split of the plan limits by model
 
 const days = new Map();
 /** The calendar day on this computer, such as "2026-12-24". Remembered per 15 minutes, the smallest step between time zones. */
@@ -177,6 +180,8 @@ class History {
         WHERE repos.kind <> 'repo'`),
       worktree: p('INSERT OR REPLACE INTO worktrees VALUES(?, ?)'),
       added: p('INSERT OR REPLACE INTO added VALUES(?, ?)'),
+      slot: p(`INSERT INTO slots VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(slot, folder, model) DO UPDATE SET
+        ${TOKENS.map(t => `${t} = ${t} + excluded.${t}`).join(', ')}`),
       main: p("SELECT r.root FROM usage u JOIN repos r ON r.key = u.repo AND r.kind = 'repo' WHERE u.sid = ? GROUP BY u.repo ORDER BY SUM(u.out) DESC LIMIT 1"),
       outs: p('SELECT repo, SUM(out) AS n FROM usage WHERE sid = ? GROUP BY repo'),
       closed: p('SELECT sid, file, via, last, repo FROM sessions WHERE last >= ? AND file IS NOT NULL ORDER BY last DESC'),
@@ -198,14 +203,14 @@ class History {
 
   // -------------------------------------------------------------- adding up one log
 
-  /** Reads what is new in one log. f = { file, sid, sub, size, mtime } from core.listLogs. */
+  /** Reads what is new in one log. f = { file, sid, sub, folder, size, mtime } from core.listLogs. */
   read(f, repos) {
     const row = this.q.file.get(f.file);
     const id = row ? row.id : Number(this.q.addFile.run(f.file, f.sid).lastInsertRowid);
     const more = row && f.size >= row.offset;       // a smaller file was replaced, so start again
     const from = more ? row.offset : 0;
     const st = stateOf(more ? row : null);
-    const c = { id, f, repos, st, adds: new Map(), trees: new Map(), spans: [] };
+    const c = { id, f, repos, st, adds: new Map(), trees: new Map(), slots: new Map(), spans: [] };
     const end = f.size > from ? core.readLines(f.file, from, buf => { const e = core.parseEntry(buf); if (e && e.ts) this.entry(c, e); }) : from;
 
     for (const [k, t] of c.adds) {
@@ -213,6 +218,7 @@ class History {
       this.q.usage.run(day, f.sid, repo, model, ...TOKENS.map(n => t[n]));
     }
     this.saveTrees(c);
+    this.saveSlots(c);
     if (st.span) c.spans.push(st.span);
     for (const s of c.spans) this.q.span.run(id, s.a, s.b, f.sid, s.repo);
     const repo = st.repo ? st.repo.key : '';
@@ -282,9 +288,10 @@ class History {
   }
 
   add(c, e, t) {
-    const r = c.st.repo, k = `${dayOf(e.ts)}\n${r ? r.key : ''}\n${prices.priceKey(e.model, e.usage)}`;
+    const r = c.st.repo, model = prices.priceKey(e.model, e.usage), k = `${dayOf(e.ts)}\n${r ? r.key : ''}\n${model}`;
     addTo(c.adds, k, t);
     if (r && r.tree) addTo(c.trees, `${k}\n${r.tree.key}`, t);
+    addTo(c.slots, `${Math.floor(e.ts / SLOT) * SLOT}\n${model}`, t);
   }
 
   saveTrees(c) {
@@ -292,6 +299,56 @@ class History {
       const [day, repo, model, tree] = k.split('\n');
       this.q.tree.run(day, c.f.sid, repo, model, tree, ...TOKENS.map(n => t[n]));
     }
+  }
+
+  saveSlots(c) {
+    if (!c.f.folder) return;
+    const folder = core.pathKey(c.f.folder);
+    for (const [k, t] of c.slots) {
+      const [slot, model] = k.split('\n');
+      this.q.slot.run(Number(slot), folder, model, ...TOKENS.map(n => t[n]));
+    }
+  }
+
+  /**
+   * Once, for a history that is older than the slots table: fills the slots from the logs changed since `since`, but only up to where history
+   * has read each one (read() adds the rest), and only the messages that history counted in that log, with the output it counted.
+   */
+  fillSlots(logs, since) {
+    for (const f of logs) {
+      const row = f.mtime >= since && this.q.file.get(f.file);
+      if (!row || !row.offset) continue;
+      const last = new Map();
+      try {
+        core.readLines(f.file, 0, (buf, at) => {
+          if (at >= row.offset) return;
+          const e = core.parseEntry(buf);
+          if (e && e.type === 'assistant' && e.ts >= since && e.id && e.usage && e.model && e.model !== '<synthetic>') last.set(e.id, e);
+        });
+      } catch { continue; }         // gone or locked: those few tokens stay out of the split
+      const c = { f, st: {}, adds: new Map(), slots: new Map() };   // no repo: only the slots are saved
+      for (const e of last.values()) {
+        const s = this.q.seen.get(hash(e.id));
+        if (s && s.file === row.id) this.add(c, e, { ...tokensOf(e), out: s.out });
+      }
+      this.saveSlots(c);
+    }
+  }
+
+  /**
+   * The estimated API cost of each model between a and b, in the given Claude folders, all sessions counted (scripts and helpers use the plan
+   * too). [{ model, cost, tokens }], cost null for a model without a price. Only what this computer's logs show.
+   */
+  models(folders, a, b) {
+    const keys = new Set(folders.map(core.pathKey)), by = new Map();
+    for (const r of this.db.prepare('SELECT * FROM slots WHERE slot > ? AND slot < ?').all(a - SLOT, b)) {
+      if (!keys.has(r.folder)) continue;
+      const name = r.model.split('|')[0], cost = prices.cost(r.model, r), m = by.get(name) || { model: name, cost: 0, tokens: 0 };
+      m.cost = cost === null || m.cost === null ? null : m.cost + cost;
+      m.tokens += r.tin + r.w5 + r.w1 + r.read + r.out;
+      by.set(name, m);
+    }
+    return [...by.values()];
   }
 
   work(c, a, b) {
@@ -683,6 +740,27 @@ class History {
   }
 }
 
+/** "claude-opus-5-6" is "Opus 5.6". */
+const modelLabel = m => {
+  const x = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(m);
+  return x ? `${x[1][0].toUpperCase()}${x[1].slice(1)} ${x[2]}${x[3] ? `.${x[3]}` : ''}` : m;
+};
+
+/**
+ * A percent split by the cost share of each model, from models(): [{ model, percent }], biggest first. The parts add up to the percent
+ * (largest remainder). The server splits 100: each model's share of what was used of a limit. A model without a price gets percent null. [] when the logs show nothing in that window.
+ * ponytail: the share is the estimated API cost on this computer; Anthropic does not say how it weighs each model, nor what other computers used.
+ */
+function splitPercent(models, percent) {
+  const priced = models.filter(m => m.cost > 0), total = priced.reduce((n, m) => n + m.cost, 0);
+  if (!total) return [];
+  const parts = priced.map(m => { const exact = (percent * m.cost) / total; return { model: modelLabel(m.model), tokens: m.tokens || 0, exact, percent: Math.floor(exact) }; });
+  let left = percent - parts.reduce((n, p) => n + p.percent, 0);
+  for (const p of [...parts].sort((a, b) => b.exact - b.percent - (a.exact - a.percent))) if (left-- > 0) p.percent++;
+  return [...parts.sort((a, b) => b.exact - a.exact).map(({ model, tokens, percent: p }) => ({ model, tokens, percent: p })),
+    ...models.filter(m => m.cost === null).map(m => ({ model: modelLabel(m.model), tokens: m.tokens || 0, percent: null }))];
+}
+
 /** The report as a table for Excel. */
 function toCsv(report) {
   // A cell that starts with = + - or @ would run as a formula, so put a quote mark before it.
@@ -751,6 +829,14 @@ async function runWorker({ dbFile, folders, follow }) {
   });
   const pause = ms => new Promise(r => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
 
+  // A history made before the slots table: fill the last 8 days of slots once (the weekly limit looks back 7 days).
+  if (history.db.prepare('PRAGMA user_version').get().user_version < 1) {
+    history.transaction(() => {
+      history.fillSlots(core.listLogs(dirs), Date.now() - 8 * DAY);
+      history.db.exec('PRAGMA user_version = 1');
+    });
+  }
+
   for (;;) {
     const began = Date.now();
     const today = core.startOfDay(began);
@@ -806,4 +892,4 @@ if (!isMainThread && workerData && workerData.claudeWatch) {
   runWorker(workerData).catch(e => { throw e; });
 }
 
-module.exports = { History, startWorker, toCsv, inOrder, dayOf, hash, rangeStart, RANGES, buckets };
+module.exports = { History, startWorker, toCsv, inOrder, splitPercent, dayOf, hash, rangeStart, RANGES, buckets };

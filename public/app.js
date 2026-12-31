@@ -383,35 +383,163 @@ const NO_NUMBERS = {
   none: 'Claude gave no numbers. Is this account still signed in?',
   later: 'No answer from Claude now. It tries again soon',
 };
-let usagePrint = '';
+let usagePrint = '', usageCards = [], shownLimit = null;
+const PLAN_LIMITS = new Set(['session', 'five_hour', 'weekly_all', 'seven_day']);      // not the limits for one model, such as Fable
+const pctOf = p => (p === null ? '–' : `${p}%`);
+const tone = p => (p >= 90 ? ' full' : p >= 75 ? ' high' : '');
 function drawUsage() {
   const list = data.usage || [], t = now();
   const cards = list.map(a => {
     const age = a.at ? span(t - a.at) : '', late = !a.at || t - a.at > 15 * MIN;
     return {
-      name: a.email || 'Another account',
+      email: a.email || '',
       note: [a.folders.length ? '' : 'Not signed in now', !a.at ? '' : age === 'under 1 min' ? 'Updated just now' : `Updated ${age} ago`, late ? NO_NUMBERS[a.problem] || (a.at ? '' : 'No numbers yet') : ''].filter(Boolean).join(' · '),
       old: late,
-      limits: a.limits.map(l => {
+      limits: a.limits.filter(l => PLAN_LIMITS.has(l.kind)).map(l => {
         const over = l.resets > 0 && l.resets <= t;       // a new period began after the numbers were saved
         const day = l.resets ? new Date(l.resets).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: true }).replace(/\s(?=[ap]m$)/i, '\u00a0') : '';
-        return { name: l.name, percent: over ? null : l.percent, reset: over ? 'Has reset since then' : day ? `Resets ${day}` : '' };
+        const during = /^(session|five_hour)$/.test(l.kind) ? 'last 5 hours' : 'last 7 days';      // what the model rows count
+        return { name: l.name, percent: over ? null : l.percent, reset: over ? 'Has reset since then' : day ? `Resets ${day} · in ${span(l.resets - t)}` : '', during, models: over ? [] : l.models || [] };
       }),
     };
   });
   const print = JSON.stringify(cards);
   if (print === usagePrint) return;
   usagePrint = print;
+  usageCards = cards;
   $('usage').hidden = !cards.length;
   $('usage').replaceChildren(...cards.map(c => {
     const limits = el('div', 'limits', ...c.limits.map(l => {
-      const fill = el('i'), bar = el('div', 'meter', fill), p = l.percent;
-      fill.style.width = `${Math.min(100, p || 0)}%`;
-      return el('div', `limit${p >= 90 ? ' full' : p >= 75 ? ' high' : ''}`, el('div', 'limit-head', el('span', '', l.name), el('b', '', p === null ? '–' : `${p}%`)), bar, el('small', '', l.reset));
+      const p = l.percent, parts = l.models.filter(m => m.percent);
+      // One piece of the bar per model (its share of the used part), each lighter than the one before. Without a split, one piece.
+      const fills = parts.length ? parts.map((m, i) => { const f = el('i'); f.style.width = `${(Math.min(100, p) * m.percent) / 100}%`; f.style.opacity = SHADES[Math.min(i, 3)]; return f; })
+        : [el('i')];
+      if (!parts.length) fills[0].style.width = `${Math.min(100, p || 0)}%`;
+      // A click opens the pop-up with the use of each model.
+      const open = button(`limit${tone(p)}`, null, () => { shownLimit = [c.email, l.name]; drawLimit(); if (!$('limitset').open) $('limitset').showModal(); });
+      open.setAttribute('aria-haspopup', 'dialog');
+      open.title = 'Show the use of each model';
+      open.append(el('div', 'limit-head', el('span', '', l.name), el('b', '', pctOf(p))), el('div', 'meter', ...fills), el('small', '', l.reset));
+      return open;
     }));
-    return el('section', 'account', el('header', '', el('h2', '', c.name), el('span', c.old ? 'old' : '', c.note)), c.limits.length ? limits : null);
+    return el('section', 'account', el('header', '', el('div', '', el('h2', '', 'Claude Usage'), el('p', '', c.email || 'Another account')), el('span', c.old ? 'old' : '', c.note)), c.limits.length ? limits : null);
   }));
+  if ($('limitset').open) drawLimit();
 }
+/** The pop-up of one limit: each model's tokens and its share of what was used. */
+function drawLimit() {
+  const c = usageCards.find(x => x.email === shownLimit[0]), l = c && c.limits.find(x => x.name === shownLimit[1]);
+  if (!l) return $('limitset').close();
+  setText($('lim-state'), `${pctOf(l.percent)} used`);
+  setText($('lim-title'), l.name);
+  setText($('lim-sub'), l.reset);
+  $('lim-body').className = `models${tone(l.percent)}`;
+  setText($('lim-from'), `This system · ${l.during}`);
+  setText($('lim-note'), 'An estimate from the Claude logs on this computer only. Use on claude.ai or another computer is not in it.');
+  const rows = l.models.map((m, i) => {
+    const dot = el('i', 'dot');
+    dot.style.opacity = m.percent ? SHADES[Math.min(i, 3)] : SHADES[3];
+    return el('div', 'model', el('span', '', dot, m.model),
+      el('span', '', el('span', 'tok', `${tokens(m.tokens || 0)} tokens`), el('b', '', m.percent === null ? '–' : m.percent ? `${m.percent}%` : '<1%')));
+  });
+  // The total of all models, as the last row.
+  if (rows.length) rows.push(el('div', 'model total', el('span', '', 'Total'), el('span', '', el('span', 'tok', `${tokens(l.models.reduce((n, m) => n + (m.tokens || 0), 0))} tokens`), el('b', '', '100%'))));
+  $('lim-body').replaceChildren(...(rows.length ? rows : [el('p', '', 'No use of a model was found in the logs on this computer for this period.')]));
+}
+$('lim-close').onclick = () => $('limitset').close();
+$('limitset').onclick = e => { if (e.target === $('limitset')) $('limitset').close(); };
+const SHADES = [1, 0.6, 0.38, 0.24];
+
+/** This computer's CPU and RAM on the Statics tab (/api/system): the numbers now and a line each for the last 30 minutes, both 0–100%. */
+const SPAN = 30 * MIN, LIVE = 'Live, every 5 s · last 30 minutes';
+let sys = null, sysMode = 'cpu';
+const sysUi = (() => {
+  const plot = svg('svg', { viewBox: '0 0 1000 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' });
+  for (const y of [0, 50, 100]) plot.append(svg('line', { x1: 0, x2: 1000, y1: y, y2: y, class: 'grid' }));
+  const lines = { cpu: svg('polyline', { class: 'cpu' }), ram: svg('polyline', { class: 'ram' }) };
+  const cross = svg('line', { y1: 0, y2: 100, class: 'cross' });
+  plot.append(lines.cpu, lines.ram, cross);
+  // Each number looks like a limit of the usage card above: name and percent, a bar, a small line under it (a detail left, the 30-minute
+  // average and peak right, under the percent).
+  const stat = (cls, name) => {
+    const v = el('b', '', '–'), sub = el('span'), span = el('span'), fill = el('i');
+    return { v, sub, span, fill, box: el('div', `limit ${cls}`, el('div', 'limit-head', el('span', '', el('i', 'dot'), name), v), el('div', 'meter', fill), el('small', 'sys-sub', sub, span)) };
+  };
+  const cpu = stat('cpu', 'CPU'), ram = stat('ram', 'RAM'), note = el('span', '', LIVE);
+  // The switch at the top right: CPU or RAM. Only that one's bar, numbers and graph are shown.
+  const modes = el('div', 'ranges small', ...['cpu', 'ram'].map(m => { const b = button('', m.toUpperCase(), () => setSysMode(m)); b.dataset.mode = m; return b; }));
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-label', 'Show CPU or RAM');
+  const peakDot = el('i', 'peak-dot'), peakLabel = el('span', 'peak-label');
+  const area = el('div', 'sys-plot', plot, el('span', 'y y100', '100%'), el('span', 'y y50', '50%'), el('span', 'y y0', '0%'), peakDot, peakLabel);
+  const stats = el('div', 'sys-stats', cpu.box, ram.box);
+  $('system').append(el('header', '', el('h2', '', 'System usage'), el('div', 'sys-head', note, modes)),
+    el('div', 'sys-body', stats, el('div', 'sys-chart', area, el('div', 'sys-x', el('span', '', '30 min ago'), el('span', '', 'now')))));
+  return { lines, cross, cpu, ram, note, area, modes, stats, peakDot, peakLabel, end: 0 };
+})();
+setSysMode(sysMode);
+const sysX = t => (((t - (sysUi.end - SPAN)) / SPAN) * 1000).toFixed(1);
+const gb = n => (n / 2 ** 30).toFixed(1);
+const pct = v => (v === null ? '–' : `${Math.round(v)}%`);
+const clockHM = t => new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+
+async function loadSystem() {
+  try {
+    const r = await fetch('api/system', { cache: 'no-store' });
+    if (r.ok) { sys = await r.json(); drawSystem(); }
+  } catch { /* the banner already says when the server is gone */ }
+}
+
+function drawSystem() {
+  const list = sys ? sys.samples : [], last = list[list.length - 1];
+  $('system').hidden = !last;
+  if (!last) return;
+  sysUi.end = last.t;
+  for (const k of ['cpu', 'ram']) {
+    const known = list.filter(s => s[k] !== null);       // a system that tells no CPU times gives null: "–", and no line
+    sysUi.lines[k].setAttribute('points', known.map(s => `${sysX(s.t)},${(100 - s[k]).toFixed(1)}`).join(' '));
+    setText(sysUi[k].v, pct(last[k]));
+    sysUi[k].fill.style.width = `${Math.min(100, last[k] || 0)}%`;
+    const avg = known.reduce((n, s) => n + s[k], 0) / known.length, top = known.reduce((a, s) => (s[k] > a[k] ? s : a), known[0]);
+    setText(sysUi[k].span, known.length ? `Avg ${Math.round(avg)}% · Peak ${Math.round(top[k])}% at ${clockHM(top.t)}` : '');
+  }
+  setText(sysUi.cpu.sub, sys.cores ? many(sys.cores, 'core') : '');
+  setText(sysUi.ram.sub, `${gb(last.used ?? (sys.total * last.ram) / 100)} of ${gb(sys.total)} GB in use`);      // the bytes of the same reading; from the percent for a server that has not sent them yet
+  // The highest reading of what is shown, on the graph itself: a dot with its number.
+  const k = sysMode, known = list.filter(s => s[k] !== null);
+  for (const e of [sysUi.peakDot, sysUi.peakLabel]) e.style.display = known.length ? '' : 'none';
+  sysUi.area.dataset.mode = k;
+  if (known.length) {
+    const top = known.reduce((a, s) => (s[k] > a[k] ? s : a), known[0]);
+    const x = Number(sysX(top.t)) / 10;
+    for (const e of [sysUi.peakDot, sysUi.peakLabel]) { e.style.left = `${x}%`; e.style.top = `${100 - top[k]}%`; }
+    sysUi.peakLabel.classList.toggle('right', x < 15);      // near the left edge the label goes to the right of the dot
+    setText(sysUi.peakLabel, `Peak ${Math.round(top[k])}%`);
+  }
+}
+
+/** Shows only the CPU or only the RAM of the system card: its bar, its numbers and its graph. */
+function setSysMode(m) {
+  sysMode = m;
+  for (const b of sysUi.modes.children) b.setAttribute('aria-pressed', String(b.dataset.mode === m));
+  for (const k of ['cpu', 'ram']) {
+    sysUi[k].box.hidden = k !== m;
+    sysUi.lines[k].style.display = k === m ? '' : 'none';
+  }
+  sysUi.stats.classList.add('one');
+  drawSystem();
+}
+// Pointing at the chart shows that moment's numbers in the card's header.
+sysUi.area.onpointermove = e => {
+  if (!sys || !sys.samples.length) return;
+  const r = sysUi.area.getBoundingClientRect(), t = sysUi.end - SPAN + ((e.clientX - r.left) / r.width) * SPAN;
+  const s = sys.samples.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a));
+  sysUi.cross.setAttribute('x1', sysX(s.t));
+  sysUi.cross.setAttribute('x2', sysX(s.t));
+  sysUi.cross.style.display = 'block';
+  setText(sysUi.note, `${new Date(s.t).toLocaleTimeString('en-GB')} · CPU ${pct(s.cpu)} · RAM ${pct(s.ram)}`);
+};
+sysUi.area.onpointerleave = () => { sysUi.cross.style.display = 'none'; setText(sysUi.note, LIVE); };
 
 function setAuto(on) {
   ui.auto = on;
@@ -2193,7 +2321,7 @@ function openPage(name) {
   };
   // A calm change from one tab to the other. Not at the first start: there is nothing to change from, and a phone still finds its size then. And not below a ticket that opens at the same moment.
   if (document.startViewTransition && motionOk() && was && $(next).hidden && !/^jira=/.test(name)) document.startViewTransition(show).ready.catch(() => { /* the browser left the motion out: the tab shows all the same */ }); else show();
-  if (next === 'report') loadReport();
+  if (next === 'report') { loadReport(); loadSystem(); }
   if (jira) jira.open(next === 'jira', next === 'jira' ? name.slice(5) : '', was);
   if (next === 'tools') setTimeout(() => { tools.next = 0; lookTools(); });        // a moment later: at the start of the page this runs before the lines of that tab
   if (next === 'videos') loadVideos();
@@ -2238,6 +2366,7 @@ new Worker('ticker.js').onmessage = () => {
   if (jira) jira.tick();
   // The report is read again every 15 seconds, or less often for the long periods, which take the server longer.
   if (!$('videos').hidden && !document.hidden) loadVideos();
+  if (!$('report').hidden && !document.hidden) loadSystem();      // CPU and RAM: every 3 seconds while you look
   if (!$('report').hidden && !document.hidden && ++ticks % ({ today: 5, '7d': 10 }[ui.range] || 20) === 0) loadReport();
 };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

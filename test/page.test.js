@@ -143,10 +143,13 @@ test('the page asks for a repo, and follows its sessions between Working, Needs 
   assert.equal(await js("document.querySelectorAll('main img').length + (window.hacked || 0)"), 0, 'log text must not run');
 
   // Usage of the account
-  assert.equal(await js("document.querySelector('.account h2').textContent"), `me@example.com${evil}`);
-  assert.deepEqual(await js("[...document.querySelectorAll('.limit-head')].map(e => [...e.children].map(x => x.textContent).join(' '))"), ['Session (5hr) –', 'Weekly (7 day) 77%', 'Fable limit 95%']);
+  assert.deepEqual(await js("[...document.querySelectorAll('.account header h2, .account header p')].slice(0, 2).map(e => e.textContent)"), ['Claude Usage', `me@example.com${evil}`]);
+  assert.deepEqual(await js("[...document.querySelectorAll('#usage .limit-head')].map(e => [...e.children].map(x => x.textContent).join(' '))"), ['Session (5hr) –', 'Weekly (7 day) 77%'], 'not the limit of one model');
   assert.match(await js("document.querySelector('.account header span').textContent"), /^Updated (just now|\d min ago)$/);
-  assert.equal(await js("document.querySelectorAll('.limit.high').length * 10 + document.querySelectorAll('.limit.full').length"), 11);
+  assert.equal(await js("document.querySelectorAll('#usage .limit.high').length * 10 + document.querySelectorAll('#usage .limit.full').length"), 10);
+  assert.deepEqual(await js("document.querySelectorAll('#usage .limit')[1].click(); [document.getElementById('limitset').open, document.getElementById('lim-title').textContent, document.getElementById('lim-state').textContent]"), [true, 'Weekly (7 day)', '77% used'], 'a click on a bar opens its pop-up');
+  assert.equal(await js("document.querySelector('#limitset .from-system').textContent"), 'This system · last 7 days', 'a label above the rows says they are of this computer only');
+  await js("document.getElementById('lim-close').click()");
 
   // Alerts: the button opens a window with the choices. "While this page is open" shows a first message at once.
   await js("document.getElementById('alerts').click()");
@@ -232,6 +235,15 @@ test('the page asks for a repo, and follows its sessions between Working, Needs 
   await go();
   await reach('1 0 1 2');
 
+  // The system usage card is read only while the Statics tab is open: it is the last thing this test looks at.
+  await js("document.getElementById('tab-report').click()");        // the system card is only read while the Statics tab is open
+  await until(() => js("!document.getElementById('system').hidden"), 'the system usage card');
+  assert.deepEqual(await js("[...document.querySelectorAll('#system .sys-stats .limit')].map(e => [e.hidden, e.querySelector('.limit-head').textContent.slice(0, 3)])"), [[false, 'CPU'], [true, 'RAM']], 'CPU only, until RAM is chosen');
+  await js("[...document.querySelectorAll('#system .sys-head button')][1].click()");
+  assert.deepEqual(await js("[...document.querySelectorAll('#system .sys-stats .limit')].map(e => e.hidden)"), [true, false], 'RAM only after the switch');
+  await until(() => js("/^Peak \\d+%$/.test(document.querySelector('#system .peak-label').textContent)"), 'the highest reading on the graph');
+  assert.equal(await js("document.querySelectorAll('#system .avg, #system .avg-label').length"), 0, 'only the highest reading is marked, no average line');
+
   // The server stops: the page says so
   await stop();
   await until(() => js(`!document.getElementById('banner').hidden && document.getElementById('banner').textContent.includes('${WIN ? 'start.bat' : 'start.sh'}')`), 'the warning', 20_000);
@@ -269,7 +281,7 @@ test('All repos: preselected on the first start, one list for every repo, a filt
     const shown = () => js(`[document.getElementById('${tab.toLowerCase()}').offsetParent !== null, document.getElementById('board').offsetParent === null, document.getElementById('repo').hidden]`);
     await until(async () => (await shown()).join() === 'true,true,true', `the tab ${tab}`);
   }
-  await js("[...document.querySelectorAll('.tabs button')].find(b => b.textContent === 'Report').click()");
+  await js("[...document.querySelectorAll('.tabs button')].find(b => b.textContent === 'Statics').click()");
   await until(() => js("['blog', 'shop'].every(n => document.getElementById('report').innerText.includes(n))"), 'a line for each repo');
   assert.deepEqual(errors, []);
 });
@@ -850,7 +862,7 @@ test('Jira: the tab shows the board, a session puts its state on its ticket, and
 
   // The tab "Now" shows: nobody looks at Jira, so nothing asks for it.
   await until(async () => await js("[...document.querySelectorAll('.count .num')].map(e => e.textContent).join(' ')") === '1 1 0 1', 'the sessions');
-  assert.deepEqual(await js("[...document.querySelectorAll('.tabs button')].map(b => b.textContent + ':' + b.getAttribute('aria-current'))"), ['Now:page', 'Report:false', 'Videos:false', 'Chat:false', 'Kafa Brain:false', 'Jira:false', 'Connectors & skills:false']);
+  assert.deepEqual(await js("[...document.querySelectorAll('.tabs button')].map(b => b.textContent + ':' + b.getAttribute('aria-current'))"), ['Now:page', 'Statics:false', 'Videos:false', 'Chat:false', 'Kafa Brain:false', 'Jira:false', 'Connectors & skills:false']);
   await sleep(3500);
   assert.deepEqual([f.asked.view, await p.count('#jira select'), await js("document.getElementById('jira').hidden")], [0, 0, true]);
 

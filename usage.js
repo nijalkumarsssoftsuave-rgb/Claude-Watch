@@ -30,13 +30,13 @@ class Usage {
     for (const a of core.readUsage(folders, this.seen, this.home)) {
       this.take(a.id, a);
       if (!a.signedIn) continue;
-      here.set(a.id, [...(here.get(a.id) || []), path.basename(a.folder)]);
+      here.set(a.id, [...(here.get(a.id) || []), a.folder]);
       if (this.ask && a.ask !== null && !can.has(a.id)) can.set(a.id, a);
     }
     this.keep();
     if (!this.busy) this.busy = this.refresh([...can.values()]).finally(() => { this.busy = null; });
     return Object.entries(this.saved)
-      .map(([id, a]) => ({ id, ...a, folders: here.get(id) || [], problem: can.has(id) ? (this.asked.get(id) || { problem: 'asking' }).problem : '' }))
+      .map(([id, a]) => ({ id, ...a, folders: (here.get(id) || []).map(f => path.basename(f)), dirs: here.get(id) || [], problem: can.has(id) ? (this.asked.get(id) || { problem: 'asking' }).problem : '' }))
       .sort((a, b) => (b.folders.length > 0) - (a.folders.length > 0) || a.email.localeCompare(b.email) || a.id.localeCompare(b.id));
   }
 

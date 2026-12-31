@@ -1074,11 +1074,12 @@ function usageIn(j) {
 
 // ---------------------------------------------------------------- all logs, for the reports
 
-/** Every log in the Claude folders, with the session it belongs to. Helper logs belong to their parent session. */
+/** Every log in the Claude folders, with the session and the Claude folder it belongs to. Helper logs belong to their parent session. */
 function listLogs(folders) {
   const out = [];
+  let folder;
   const add = (file, sid, sub) => {
-    try { const s = fs.statSync(file); out.push({ file, sid, sub, size: s.size, mtime: Math.round(s.mtimeMs) }); } catch { /* just removed */ }
+    try { const s = fs.statSync(file); out.push({ file, sid, sub, folder, size: s.size, mtime: Math.round(s.mtimeMs) }); } catch { /* just removed */ }
   };
   const walkSub = (dir, sid, depth) => {
     let entries;
@@ -1087,7 +1088,7 @@ function listLogs(folders) {
       if (e.isDirectory()) { if (depth < 4) walkSub(path.join(dir, e.name), sid, depth + 1); } else if (e.name.endsWith('.jsonl')) add(path.join(dir, e.name), sid, true);
     }
   };
-  for (const folder of folders) {
+  for (folder of folders) {
     const root = path.join(folder, 'projects');
     for (const d of list(root)) {
       let entries;

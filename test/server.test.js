@@ -6,7 +6,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const core = require('../core.js');
-const { createApp, createHandler, hostKind, alertOf, deviceName, PORT, HOST } = require('../server.js');
+const { createApp, createHandler, hostKind, vmStatAvailable, alertOf, deviceName, PORT, HOST } = require('../server.js');
 const { Push } = require('../push.js');
 const { sameUser, myPort, userOf, written } = require('../same-user.js');
 const { repoFree, tempDir, write, place, you, claude, title, lines, repo, worktree, follow, logPath, snapshot, pushDevice, openPush } = require('./helpers.js');
@@ -524,6 +524,43 @@ test('the Chat is only for this computer and our own page: list, read, ask, stop
   assert.equal((await go('/api/chat', PHONE)).status, 403, 'not from a phone');
   assert.equal((await go('/api/chat/ask', { ...PHONE, ...JSON_TYPE }, 'POST', '{"question":"x"}')).status, 405);
   assert.equal(did.length, 4, 'nothing refused reached the chat');
+});
+
+test('CPU and RAM: real numbers on this system, kept only in memory, and macOS RAM counts the cache it gives back', async t => {
+  const dir = tempDir();
+  const app = createApp({ dataDir: path.join(dir, 'data'), folders: [path.join(dir, '.claude')], history: false });
+  t.after(() => app.close());
+  await new Promise(r => setTimeout(r, 1300));       // the first reading comes after 1 s
+  const s = app.system();
+  assert.deepEqual(Object.keys(s), ['cores', 'total', 'samples']);
+  assert.ok(s.cores > 0 && s.total > 0, `${process.platform}: cores and RAM are known`);
+  const [one] = s.samples;
+  assert.deepEqual(Object.keys(one), ['t', 'cpu', 'ram', 'used']);
+  assert.ok(one.cpu >= 0 && one.cpu <= 100 && one.ram > 0 && one.ram <= 100, `${process.platform}: CPU ${one.cpu}%, RAM ${one.ram}%`);
+  assert.ok(!fs.readdirSync(dir).includes('data') || !fs.readdirSync(path.join(dir, 'data')).some(f => /system|cpu|ram/i.test(f)), 'nothing written to disk');
+
+  // vm_stat of a Mac with Apple silicon (16 KB pages) and of an Intel Mac (4 KB pages).
+  const mac = size => `Mach Virtual Memory Statistics: (page size of ${size} bytes)
+Pages free:                               12345.
+Pages active:                            234567.
+Pages inactive:                          223344.
+Pages speculative:                         5678.
+Pages throttled:                              0.
+Pages wired down:                        123456.
+Pages purgeable:                          10000.
+"Translation faults":                 123456789.
+Pages occupied by compressor:             98765.
+`;
+  assert.equal(vmStatAvailable(mac(16384)), (12345 + 5678 + 223344) * 16384);
+  assert.equal(vmStatAvailable(mac(4096)), (12345 + 5678 + 223344) * 4096);
+  assert.equal(vmStatAvailable('vm_stat: not found'), null);
+
+  // As after 2 hours of sleep: the next reading throws out what is older than 30 minutes.
+  const real = Date.now;
+  t.after(() => { Date.now = real; });
+  Date.now = () => real() + 2 * 60 * MIN;
+  await new Promise(r => setTimeout(r, 5000));
+  assert.equal(app.system().samples.length, 1, 'only the new reading is left');
 });
 
 // ---------------------------------------------------------------- push

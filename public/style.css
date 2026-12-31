@@ -263,18 +263,76 @@ main > section { animation: fade .22s var(--ease); }
 
 /* ---------- usage of each account ---------- */
 #now { display: flex; flex-direction: column; }
-.usage { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 14px; margin-bottom: 18px; }
-.account { min-width: 0; padding: 12px 16px; border-radius: 14px; background: var(--card); box-shadow: var(--shadow); }
-.account header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; color: var(--ink-3); font-size: 12.5px; }
-.account h2 { margin: 0; font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+/* The usage cards of the accounts left, this computer right: half the row each. */
+.tops { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 18px; margin-bottom: 18px; }
+.usage { display: grid; grid-auto-rows: 1fr; gap: 14px; min-width: 0; }
+.account { min-width: 0; padding: 16px 20px; border-radius: 14px; background: var(--card); box-shadow: var(--shadow); }
+.account header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 12px; color: var(--ink-3); font-size: 12.5px; }
+.account h2 { margin: 0; font-size: 20px; font-weight: 750; color: var(--ink); overflow-wrap: anywhere; }
+.account header p { margin: 1px 0 0; overflow-wrap: anywhere; }
 .account .old { color: var(--needs-ink); }
-.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px 20px; margin-top: 8px; }
+.limits { display: grid; gap: 10px; margin-top: 12px; }
+button.limit { display: block; width: calc(100% + 16px); margin: 0 -8px; padding: 6px 8px; border: 0; border-radius: 10px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background .15s; }
+button.limit:hover { background: var(--tint); }
+button.limit small { display: block; }
 .limit-head { display: flex; justify-content: space-between; gap: 8px; font-size: 13.5px; }
 .limit small { color: var(--ink-3); font-size: 12px; }
-.meter { height: 6px; margin: 4px 0 3px; border-radius: 3px; background: var(--tint-2); overflow: hidden; }
-.meter i { display: block; height: 100%; border-radius: 3px; background: var(--working); }
-.limit.high .meter i { background: var(--needs); }
-.limit.full .meter i { background: var(--stuck); }
+.meter { display: flex; height: 6px; margin: 4px 0 3px; border-radius: 3px; background: var(--tint-2); overflow: hidden; }
+.meter i { display: block; flex: none; height: 100%; border-radius: 0; background: var(--working); }
+.meter i:last-child { border-radius: 0 3px 3px 0; }
+.limit.high .meter i, .models.high .dot { background: var(--needs); }
+.limit.full .meter i, .models.full .dot { background: var(--stuck); }
+
+/* the pop-up of one limit */
+#limitset { width: min(460px, calc(100vw - 40px)); }
+.from-system { margin: 0 0 9px; color: var(--ink-3); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.lim-sub { margin: -6px 0 14px; color: var(--ink-3); font-size: 13.5px; }
+.models { display: grid; gap: 9px; font-size: 14.5px; }
+.models .model { display: flex; justify-content: space-between; gap: 8px; white-space: nowrap; }
+.models .tok { margin-right: 12px; color: var(--ink-3); }
+.models b { display: inline-block; min-width: 3.2em; text-align: right; font-weight: 650; }
+.models .total { margin-top: 2px; padding-top: 9px; border-top: 1px solid var(--line); font-weight: 650; }
+.models .dot { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--working); }
+.lim-note { margin: 16px 0 0; color: var(--ink-3); font-size: 12.5px; }
+
+/* ---------- system usage: CPU and RAM (the numbers use the .limit look of the usage card) ---------- */
+#report { scroll-margin-top: 100vh; }      /* #report in the address must not scroll past the cards at the top */
+.system { --cpu: var(--working); --ram: light-dark(#f47230, #e76624); display: flex; flex-direction: column; }
+/* The two bars in one row, the chart below them; it fills the height that the usage card beside it has. */
+.sys-body { flex: 1; display: flex; flex-direction: column; gap: 16px; margin-top: 12px; }
+.sys-chart { flex: 1; display: flex; flex-direction: column; }
+.sys-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 32px; }
+.sys-stats.one { grid-template-columns: minmax(0, 1fr); }
+.sys-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; }
+.limit .sys-sub { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
+.sys-sub span + span { margin-left: auto; }        /* average and peak stay under the percent, also when the line wraps */
+.system .dot { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; }
+.system .cpu .dot, .system .cpu .meter i { background: var(--cpu); }
+.system .ram .dot, .system .ram .meter i { background: var(--ram); }
+.sys-plot { position: relative; flex: 1; min-height: 110px; margin-left: 38px; cursor: crosshair; }
+.sys-plot svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
+.sys-plot polyline { fill: none; stroke-width: 2px; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.sys-plot .cpu { stroke: var(--cpu); }
+.sys-plot .ram { stroke: var(--ram); }
+.sys-plot .grid { stroke: var(--line-soft); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.sys-plot .cross { display: none; stroke: var(--ink-3); stroke-width: 1px; vector-effect: non-scaling-stroke; }
+.sys-plot { --c: var(--cpu); }
+.sys-plot[data-mode="ram"] { --c: var(--ram); }
+.sys-plot .peak-label, .sys-plot .peak-dot { position: absolute; pointer-events: none; }
+.sys-plot .peak-dot { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 2px var(--card); }
+.sys-plot .peak-label { transform: translate(-100%, -50%); margin-left: -10px; font-size: 11px; font-weight: 650; color: var(--ink-2); white-space: nowrap; }
+.sys-plot .peak-label.right { transform: translateY(-50%); margin-left: 10px; }
+.sys-plot .y { position: absolute; left: -38px; width: 32px; text-align: right; transform: translateY(-50%); color: var(--ink-4); font-size: 11px; }
+.sys-plot .y100 { top: 0; }
+.sys-plot .y50 { top: 50%; }
+.sys-plot .y0 { top: 100%; }
+.sys-x { display: flex; justify-content: space-between; margin: 6px 0 0 38px; color: var(--ink-4); font-size: 11px; }
+@media (max-width: 900px) {
+  .sys-stats { gap: 10px 20px; }
+}
+@media (max-width: 1100px) {
+  .tops { grid-auto-flow: row; }
+}
 
 .extras { display: grid; gap: 10px; margin-top: 26px; justify-items: start; color: var(--ink-2); font-size: 14.5px; }
 .extras p { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
@@ -510,7 +568,6 @@ tfoot td { border-top: 2px solid var(--line); font-weight: 700; background: var(
   main { padding: 6px 16px 20px; }
   .banner { margin: 0 16px 14px; }
   footer { padding: 0 16px calc(24px + env(safe-area-inset-bottom)); }
-  .usage { order: 1; margin: 22px 0 0; }
   .extras { order: 2; }
   .list { scroll-margin-top: 12px; }
   .board .count { padding: 12px 15px 13px; border-radius: 18px; transform: none; }
