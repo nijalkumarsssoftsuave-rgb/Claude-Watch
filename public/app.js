@@ -27,6 +27,7 @@ let tag = '';             // tells the server which answer we already have
 let clock = 0;            // difference between the server's clock and this device's clock
 let lastSeen = 0;
 let report = null;
+const THEIRS = location.pathname.startsWith('/u/');      // another user's page (remote-users.js): only Now and Report exist there
 let jira = null;          // the Jira tab: jira.js, which comes after this file, puts it here
 
 // ---------------------------------------------------------------- small helpers
@@ -320,7 +321,7 @@ function draw(moved = false) {
   const shownOpen = filtered ? mine.filter(s => s.open).length : total;
   const line = [el('b', '', data.repo.name), ` · ${shownOpen}`, el('span', 'long', shownOpen === 1 ? ' session' : ' sessions'), ' open'];
   if ($('summary').textContent !== line.map(x => x.textContent || x).join('')) $('summary').replaceChildren(...line);
-  $('summary').title = data.repo.root || 'Every repo on this computer';
+  $('summary').title = data.repo.root || (THEIRS ? 'Every repo on their computer' : 'Every repo on this computer');
   const needs = data.sessions.filter(s => s.state === 'needs').length;
   document.title = needs ? `(${needs}) Claude Watch` : 'Claude Watch';
   const face = needs ? 'icon-needs.svg' : 'icon.svg';
@@ -465,7 +466,7 @@ async function askState() {
       clearTimeout(notice);
       notice = 0;
       $('banner').className = 'banner bad';
-      setText($('banner'), /^Refused/.test(e.message) ? e.message
+      setText($('banner'), /^(Refused|Can't reach)/.test(e.message) ? e.message
         : `Not connected${lastSeen ? `. These numbers are from ${clockTime(lastSeen)}` : ''}. Is Claude Watch still running? Start it again with ${data && data.windows === false ? 'start.sh' : 'start.bat'}.`);
       $('banner').hidden = false;
     }
@@ -521,6 +522,7 @@ const APPLE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(
 let refused = false;                                       // did this address refuse sw.js? See tryWorker
 /** Why this browser cannot have push here, or '' when it can. */
 function noPush() {
+  if (THEIRS) return 'Not for another user. Push is for the sessions of this computer.';
   if (!window.isSecureContext || refused) return `Not through this address. Push works through Tailscale: start ${data && data.windows === false ? 'phone.sh' : 'phone.bat'} on the computer and open the address that it shows.`;
   if ('serviceWorker' in navigator && 'PushManager' in window && window.Notification) return '';
   return APPLE ? 'First tap Share, then "Add to Home Screen". Open Claude Watch from there and come back here.' : 'This browser has no push.';
@@ -2179,7 +2181,9 @@ $('kitem').addEventListener('close', () => { kafa.item++; });
 
 /** Shows a tab. The name comes from the address: "", "report", "videos", "chat", "kafa" or "kafa/tickets" for one section, "jira" or "jira=SHOP-12" for one ticket, "tools". */
 function openPage(name) {
-  const next = /^jira(=|$)/.test(name) ? 'jira' : /^kafa(\/|$)/.test(name) ? 'kafa' : PAGES.includes(name) ? name : 'now', was = page;
+  let next = /^jira(=|$)/.test(name) ? 'jira' : /^kafa(\/|$)/.test(name) ? 'kafa' : PAGES.includes(name) ? name : 'now';
+  const was = page;
+  if (THEIRS && next !== 'report') next = 'now';
   page = next;
   const show = () => {
     for (const p of PAGES) { $(p).hidden = p !== next; $(`tab-${p}`).setAttribute('aria-current', p === next ? 'page' : 'false'); }
@@ -2374,7 +2378,7 @@ async function askTools() {
 }
 const lookTools = () => { if (page === 'tools' && !document.hidden && !document.body.classList.contains('choosing') && Date.now() >= tools.next) askTools(); };
 
-const lookConns = () => { if (!document.hidden && !document.body.classList.contains('choosing') && Date.now() >= conns.next) askConns(); };
+const lookConns = () => { if (!THEIRS && !document.hidden && !document.body.classList.contains('choosing') && Date.now() >= conns.next) askConns(); };
 refresh().then(() => { lookConns(); openAlerted(); });     // together with the first answer about the sessions
 setInterval(lookConns, 1000);
 setInterval(lookTools, 1000);

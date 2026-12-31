@@ -12,6 +12,7 @@
   <script src="theme.js"></script>
   <script src="app.js" defer></script>
   <script src="jira.js" defer></script>
+  <script src="remote-users.js" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -66,6 +67,7 @@
         <button type="button" id="phonebtn" class="tool round" aria-label="Your phone" title="Your phone" hidden><svg><use href="#i-phone"/></svg></button>
         <button type="button" id="theme" class="tool round" aria-label="Switch to dark colours"><svg class="moon"><use href="#i-moon"/></svg><svg class="sun"><use href="#i-sun"/></svg></button>
         <span id="live" class="live"><svg class="ring" viewBox="0 0 20 20"><circle class="track" cx="10" cy="10" r="7.500"/><circle class="fill" cx="10" cy="10" r="7.500"/></svg><span id="live-text">Live</span></span>
+        <button type="button" id="userbtn" class="tool ru-btn" aria-haspopup="dialog" hidden><span id="userbtn-text">Remote User</span></button>
       </div>
     </div>
   </header>
@@ -302,6 +304,16 @@
       </header>
       <h2 id="k-title">Use the Kafa Brain in your own Claude Code</h2>
       <div id="k-body"></div>
+    </div>
+  </dialog>
+  <dialog id="ru" aria-labelledby="ru-title">
+    <div class="sheet">
+      <header>
+        <div id="ru-state"></div>
+        <button type="button" id="ru-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="ru-title">Remote users</h2>
+      <div id="ru-body"></div>
     </div>
   </dialog>
   <dialog id="replyset" aria-labelledby="r-title">

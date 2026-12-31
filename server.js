@@ -35,10 +35,10 @@ const HEADERS = {
 
 /**
  * The only requests that may do something: the repo to follow, phone access, the reply settings, what a hook tells, everything of the
- * Jira tab, the Videos tab and the Chat tab, all from this computer only, and your reply.
+ * Jira tab, the Videos tab, the Chat tab and the list of remote users, all from this computer only, and your reply.
  */
 const CHANGES = new Set(['/api/repo', '/api/remote', '/api/replies', '/api/hook', '/api/reply', '/api/push', '/api/jira', '/api/jira/ask', '/api/jira/work',
-  '/api/videos/upload', '/api/videos/drive', '/api/videos/retry', '/api/videos/hide', '/api/videos/open', '/api/videos/publish', '/api/chat/ask', '/api/chat/stop', '/api/chat/hide']);
+  '/api/videos/upload', '/api/videos/drive', '/api/videos/retry', '/api/videos/hide', '/api/videos/open', '/api/videos/publish', '/api/chat/ask', '/api/chat/stop', '/api/chat/hide', '/api/users']);
 const ALSO_PHONE = new Set(['/api/reply', '/api/push', '/api/jira/ask', '/api/jira/work']);      // what a phone may send too: a reply and a question or a start for a ticket when you allowed it, and its own push address
 
 /** 'local' for this computer, 'phone' for Tailscale, and null for any other name: that request is refused. */
@@ -148,9 +148,42 @@ function createHandler(app, { owner = tailscaleOwner, kind: kindOf = req => (sam
     return body;
   };
 
+  /** Remote User (remote-users.js): a request of another user's page is passed on to that user's computer. Looking only. */
+  const relayed = async (req, res, id, name, search) => {
+    try {
+      const r = await app.users.relay(id, name, search, req.headers['x-have']);
+      const extra = { ...(r.tag ? { 'X-Tag': r.tag } : {}), 'X-Now': String(r.now) };
+      if (r.status === 204) { res.writeHead(204, { ...HEADERS, ...extra }); return res.end(); }
+      if (name === 'report.csv') extra['Content-Disposition'] = 'attachment; filename="claude-watch.csv"';
+      return send(req, res, r.status, r.type, r.body, extra);
+    } catch (e) {
+      // The page shows a text that starts with "Refused" or "Can't reach" as it is.
+      const hint = e.problem === 'sign-in' ? ' Click Remote User, then Edit.' : '';
+      return no(req, res, e.status || 502, e.problem === 'offline' ? e.message : `Refused: ${e.message}${hint}`);
+    }
+  };
+
   const answer = async (req, res, kind) => {
     const at = req.url.indexOf('?');
-    const name = at < 0 ? req.url : req.url.slice(0, at);
+    let name = at < 0 ? req.url : req.url.slice(0, at);
+    const theirs = /^\/u\/([\w-]{1,64})(\/.*)?$/.exec(name);
+    if (theirs) {
+      if (kind !== 'local') return no(req, res, 403, 'Only from this computer.');
+      if (!app.users || !app.users.has(theirs[1])) {
+        if ((theirs[2] || '/') !== '/') return no(req, res, 404, 'Refused: this user was removed. Reload this page.');
+        res.writeHead(302, { ...HEADERS, Location: '/' });
+        return res.end();
+      }
+      // The page of a user is /u/<id>/, so that its relative addresses stay below it.
+      if (!theirs[2]) { res.writeHead(302, { ...HEADERS, Location: `/u/${theirs[1]}/` }); return res.end(); }
+      name = theirs[2];
+      if (name.startsWith('/api/')) {
+        const site = req.headers['sec-fetch-site'];
+        if (site && site !== 'same-origin' && site !== 'none') return no(req, res, 403, 'Refused: asked from another website.');
+        if (req.method !== 'GET') return no(req, res, 403, 'Only from this computer.');
+        return relayed(req, res, theirs[1], name.slice(5), at < 0 ? '' : req.url.slice(at));
+      }
+    }
     const query = new URLSearchParams(at < 0 ? '' : req.url.slice(at));
     if (name.startsWith('/api/')) {
       // Another website open in your browser must not be able to ask for this.
@@ -178,6 +211,16 @@ function createHandler(app, { owner = tailscaleOwner, kind: kindOf = req => (sam
         if (name === '/api/report') return sendJson(req, res, await app.report(range, auto));
         const file = `claude-watch-${app.repo.name.replace(/[^a-zA-Z0-9.]+/g, '-')}-${/^[a-z0-9]+$/.test(range || '') ? range : 'today'}.csv`;
         return send(req, res, 200, 'text/csv; charset=utf-8', await app.csv(range, auto), { 'Content-Disposition': `attachment; filename="${file}"` });
+      }
+      if (name === '/api/users') {               // Remote User: only this computer sees or changes the list
+        if (!here) return no(req, res, 403, 'Only from this computer.');
+        if (!app.users) return no(req, res, 404, 'Not found.');
+        try {
+          if (req.method !== 'POST') return sendJson(req, res, await app.users.list({ check: query.get('check') === '1' }));
+          const body = await posted(req, res, 4096);
+          if (!body) return undefined;
+          return sendJson(req, res, body.remove ? app.users.remove(body.remove) : await app.users.put(body));
+        } catch (e) { return send(req, res, e.status || 502, 'application/json; charset=utf-8', JSON.stringify({ error: e.message, problem: e.problem })); }
       }
       if (name === '/api/remote') {              // phone access by port forward: only this computer sees or changes it
         if (!here) return no(req, res, 403, 'Only from this computer.');
@@ -708,6 +751,7 @@ function main() {
     const { Chat } = require('./chat.js');
     app.chat = new Chat({ dataDir, log: console.log, model: typeof config.chatModel === 'string' ? config.chatModel : '' });
     app.kafa = new (require('./kafa-data.js').KafaData)();
+    app.users = new (require('./remote-users.js').RemoteUsers)({ dataDir });
     process.on('exit', () => app.chat.stopAll());
     process.on('exit', () => app.videos.stopAll());
     // The connectors of the whole computer. It starts to look when a page asks for the first time. See connectors.js.
