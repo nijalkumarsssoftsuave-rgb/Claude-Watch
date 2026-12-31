@@ -862,7 +862,7 @@ test('Jira: the tab shows the board, a session puts its state on its ticket, and
 
   // The tab "Now" shows: nobody looks at Jira, so nothing asks for it.
   await until(async () => await js("[...document.querySelectorAll('.count .num')].map(e => e.textContent).join(' ')") === '1 1 0 1', 'the sessions');
-  assert.deepEqual(await js("[...document.querySelectorAll('.tabs button')].map(b => b.textContent + ':' + b.getAttribute('aria-current'))"), ['Now:page', 'Statics:false', 'Videos:false', 'Chat:false', 'Jira:false', 'Connectors & skills:false']);
+  assert.deepEqual(await js("[...document.querySelectorAll('.tabs button')].map(b => b.textContent + ':' + b.getAttribute('aria-current'))"), ['Now:page', 'Statics:false', 'Videos:false', 'Chat:false', 'Kafa Brain:false', 'Jira:false', 'Connectors & skills:false']);
   await sleep(3500);
   assert.deepEqual([f.asked.view, await p.count('#jira select'), await js("document.getElementById('jira').hidden")], [0, 0, true]);
 

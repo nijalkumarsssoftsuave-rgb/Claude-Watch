@@ -37,14 +37,14 @@ function go() {
   out({ type: 'result', subtype: 'success', is_error: false, result: mode === 'write' ? 'Not changed: T-1 is not yours.' : '1 TB (call #2). A key: ${KEY3}', total_cost_usd: 0.01 });
 }`;
 
-function setup({ env = {}, envFile = '', down = false, timeout } = {}) {
+function setup({ env = {}, envFile = '', down = false, timeout, team = TEAM } = {}) {
   const dir = tempDir();
   const script = write(path.join(dir, 'fake.js'), FAKE);
   const logFile = path.join(dir, 'told.json');
   let mode = 'ok';
   const calls = [];
   const brain = {
-    settings: () => ({ url: 'http://192.168.15.40:4330/mcp?project=kafa-ai', token: TEAM }),
+    settings: () => ({ url: 'http://192.168.15.40:4330/mcp?project=kafa-ai', token: team }),
     rpc: async (method, params, opts) => {
       calls.push({ method, token: opts.token });
       if (down) throw new Error('The Kafa Brain server is not running at 192.168.15.40:4330. Start it: cd kafa-brain && docker compose up -d');
@@ -68,12 +68,32 @@ const finished = async (chat, id) => {
 };
 
 test('who you are: the team token without a key, User-N with KAFA_BRAIN_KEY from the environment or from .env', async () => {
-  assert.deepEqual(await setup().chat.identity(), { ok: true, key: 'team', handle: null, role: null, project: 'kafa-ai', server: 'kafa-brain 0.2.1' });
+  assert.deepEqual(await setup().chat.identity(), { ok: true, key: 'team', handle: null, role: null, project: 'kafa-ai', server: 'kafa-brain 0.2.1', url: 'http://192.168.15.40:4330/mcp?project=kafa-ai' });
   const fromEnv = await setup({ env: { KAFA_BRAIN_KEY: KEY3 } }).chat.identity();
   assert.equal(fromEnv.handle, 'User-3');
   assert.equal(fromEnv.key, 'personal');
   const fromFile = await setup({ envFile: `KAFA_BRAIN_KEY="${ADMIN}"\n` }).chat.identity();
   assert.deepEqual([fromFile.handle, fromFile.role], ['User-0', 'admin']);
+});
+
+test('no key at all: connected, reading only, and Claude gets no Authorization header', async () => {
+  const s = setup({ team: '', env: { KAFA_CHAT_AUTH: 'left over' } });
+  const me = await s.chat.identity();
+  assert.deepEqual([me.ok, me.key, me.handle], [true, 'none', null]);
+  const { id } = await s.chat.ask(null, 'Who is working on which ticket?');
+  assert.equal((await finished(s.chat, id)).state, 'done');
+  const told = s.told(), args = told.args;
+  assert.deepEqual(Object.keys(JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers['kafa-brain'].headers), ['X-Kafa-Client', 'X-Kafa-Question']);
+  assert.equal(told.env.KAFA_CHAT_AUTH, undefined);
+  const allowed = args[args.indexOf('--allowedTools') + 1].split(',');
+  assert.ok(allowed.includes('mcp__kafa-brain__team') && allowed.includes('mcp__kafa-brain__ask_data'));
+  assert.ok(!allowed.includes('mcp__kafa-brain__report'), 'and changes nothing');
+  assert.equal(labelOf('mcp__kafa-brain__ask_data', { view: 'tickets' }).label, 'Looked up tickets');
+});
+
+test('the address is known also when the server is not reachable', async () => {
+  const me = await setup({ down: true }).chat.identity();
+  assert.deepEqual([me.ok, me.url], [false, 'http://192.168.15.40:4330/mcp?project=kafa-ai']);
 });
 
 test('a key the server refuses falls back to reading with the team token, and says so', async () => {

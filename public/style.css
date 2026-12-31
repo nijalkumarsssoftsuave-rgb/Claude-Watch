@@ -1106,3 +1106,169 @@ p.tgo { margin-top: 12px; }
 .xparts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
 .xparts button { height: 40px; padding: 0 18px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: inherit; font: inherit; font-weight: 600; cursor: pointer; }
 .xparts button[aria-pressed="true"] { background: var(--ink); color: var(--card); border-color: var(--ink); }
+
+
+/* ---------- the Kafa Brain tab: data ---------- */
+.kwho { margin-bottom: 14px; font-size: 14px; color: var(--ink-2); }
+.kwho b { color: var(--ink); }
+.kline { display: flex; align-items: center; gap: 4px 6px; }
+.kline > span { flex: 1; min-width: 0; }
+.kline .p-dot { flex: none; margin: 0 8px 0 4px; }
+.khead { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#k-body > p { margin-bottom: 14px; }
+#k-body .khead h3 { margin: 0; }
+#k-body .ccode { margin: 10px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }
+.kbar { justify-content: flex-start; }
+.kbar .kage { margin-left: auto; font-size: 13px; color: var(--ink-3); }
+.kbar .tool:disabled { opacity: .5; cursor: default; }
+.kdata { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.krows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.kinfo { padding: 13px 18px; border-radius: 14px; background: var(--working-soft); font-size: 14.5px; }
+.kdata.still, .kdata.still * { animation: none; }
+.kskel, .kskels i { display: block; border-radius: 18px; background: linear-gradient(90deg, var(--tint) 25%, var(--card) 50%, var(--tint) 75%); background-size: 200% 100%; animation: shimmer 1.3s linear infinite; }
+.kdata .kskel { height: 124px; }
+.kskels { display: grid; gap: 12px; padding: 20px 22px; }
+.kskels i { height: 40px; border-radius: 10px; }
+.kdata.still .kskels i { animation: shimmer 1.3s linear infinite; }
+.ktiles { grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; }
+.ktile { border: 0; text-align: left; color: inherit; }
+.ktile strong { font-size: clamp(30px, 2.8vw, 44px); }
+.ktile.kred strong { color: var(--stuck); }
+.ktwo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.kchart { margin: 0; padding: 18px 22px 20px; }
+.kchart h2 { margin: 0 0 2px; font-size: 17px; }
+.kchart > p { margin: 0 0 12px; font-size: 13.5px; color: var(--ink-3); }
+.kchart > .knone { margin: 14px 0 6px; }
+.knone { margin: 0; font-size: 14.5px; color: var(--ink-3); }
+.kbars { display: grid; gap: 2px; }
+.kbarrow { display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; align-items: center; gap: 12px; margin: 0 -8px; padding: 7px 8px; border: 0; border-radius: 9px; background: none; text-align: left; font-size: 14px; color: var(--ink-2); }
+.kbarrow:hover { background: var(--tint); }
+.kbarrow b { min-width: 28px; text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+.ktrack { display: block; height: 14px; }
+.ktrack i { display: block; height: 100%; border-radius: 0 4px 4px 0; background: var(--working); transform-origin: left; animation: kgrow .5s var(--ease) both; }
+@keyframes kgrow { from { transform: scaleX(0); } }
+.kfeed { list-style: none; margin: 8px 0 0; padding: 0; }
+.kfeed li { display: grid; justify-items: start; gap: 2px; padding: 9px 0; font-size: 14.5px; overflow-wrap: anywhere; }
+.kfeed li + li { border-top: 1px solid var(--line-soft); }
+.kfeed .link { text-align: left; }
+.kfeed small { font-size: 13px; color: var(--ink-3); }
+.ksoft { color: var(--ink-2); }
+.kstrip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(104px, 1fr); gap: 10px; overflow-x: auto; padding: 3px 3px 8px; margin: -3px -3px -8px; scrollbar-width: none; }
+.kbar .ranges { scrollbar-width: none; }
+.kstrip button { display: grid; gap: 1px; padding: 11px 15px; border: 1.5px solid transparent; border-radius: 14px; background: var(--card); color: var(--ink-2); text-align: left; font-size: 13.5px; box-shadow: 0 1px 2px var(--sh-1); transition: border-color .18s, background .18s, transform .12s; }
+.kstrip button:active { transform: scale(.98); }
+.kstrip button:hover { border-color: var(--line-2); }
+.kstrip button[aria-pressed="true"] { border-color: var(--working); background: var(--working-soft); color: var(--ink); }
+.kstrip b { font-size: 21px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.kfilters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.kfind, .ksel { height: 40px; border: 1px solid var(--line); border-radius: 11px; background: var(--card); color: var(--ink); padding: 0 12px; font-size: 14px; }
+.kfind { flex: 1 1 240px; max-width: 420px; min-width: 0; }
+.kfind, .ksel, .kbarrow, .ktable td { transition: border-color .15s, box-shadow .15s, background .15s; }
+.kfind:hover, .ksel:hover { border-color: var(--line-2); }
+.kfind:focus-visible, .ksel:focus-visible, .ksel:open { outline: 0; border-color: var(--working); box-shadow: 0 0 0 3px color-mix(in srgb, var(--working) 22%, transparent); }
+.kselbox { position: relative; display: inline-flex; min-width: 0; max-width: 260px; }
+.kselbox svg { position: absolute; right: 13px; top: 50%; margin-top: -8px; font-size: 16px; color: var(--ink-3); pointer-events: none; transition: transform .18s var(--ease); }
+.kselbox:has(.ksel:open) svg { transform: rotate(180deg); }
+.ksel { appearance: none; width: 100%; padding: 0 38px 0 14px; font-weight: 600; cursor: pointer; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.ksel.on { border-color: var(--working); }
+/* The open list in our own style, where the browser can do it and there is a mouse. Others show their own list. */
+@media (hover: hover) and (pointer: fine) {
+  @supports (appearance: base-select) {
+    .ksel, .ksel::picker(select) { appearance: base-select; }
+    .ksel { display: inline-flex; align-items: center; }
+    .ksel::picker-icon { display: none; }
+    .ksel::picker(select) { margin: 6px 0; padding: 6px; min-width: anchor-size(width); max-width: min(380px, calc(100vw - 32px)); max-height: min(340px, 60vh); overflow-y: auto; scrollbar-width: thin; border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink); box-shadow: var(--lift); opacity: 0; transform: translateY(-4px); transition: opacity .14s, transform .14s var(--ease), overlay .14s allow-discrete, display .14s allow-discrete; }
+    .ksel:open::picker(select) { opacity: 1; transform: none; }
+    @starting-style { .ksel:open::picker(select) { opacity: 0; transform: translateY(-4px); } }
+    .ksel option { display: flex; justify-content: space-between; gap: 12px; min-height: 36px; align-items: center; padding: 6px 11px; border-radius: 9px; font-size: 14px; font-weight: 500; white-space: normal; overflow-wrap: anywhere; cursor: pointer; }
+    .ksel option:hover, .ksel option:focus-visible { outline: 0; background: var(--tint); }
+    .ksel option:checked { background: var(--working-soft); font-weight: 650; }
+    .ksel option::checkmark { order: 1; color: var(--working); }
+  }
+}
+.kcheck { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; font-size: 14px; color: var(--ink-2); cursor: pointer; }
+.kcheck input { width: 17px; height: 17px; margin: 0; accent-color: var(--working); cursor: pointer; }
+.kcount { margin: 0 2px; font-size: 13.5px; color: var(--ink-3); }
+.kempty { display: grid; gap: 5px; justify-items: center; padding: 44px 24px; text-align: center; color: var(--ink-3); font-size: 14.5px; }
+.kempty b { font-size: 17px; color: var(--ink); }
+.ktable { min-width: 0; font-size: 14.5px; }
+.ktable th, .ktable td { text-align: left; vertical-align: top; }
+.ktable .knum { text-align: right; }
+.ktable .kwide { width: 46%; white-space: normal; }
+.ktable .kmid { min-width: 110px; white-space: normal; overflow-wrap: break-word; }
+.ktable td small { display: block; margin-top: 2px; font-weight: 450; font-size: 12.5px; color: var(--ink-3); }
+.kopen { cursor: pointer; }
+.kname { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; overflow-wrap: anywhere; }
+.kopen:hover .kname > span { color: var(--link); }
+.kchips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.kchip { display: inline-flex; align-items: center; gap: 7px; padding: 2px 10px 2px 8px; border-radius: 99px; background: var(--tint); color: var(--ink); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.kchip i { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-4); }
+.k-in_progress i, .k-asked i { background: var(--working); }
+.k-in_review i, .k-open i { background: var(--needs); box-shadow: 0 0 0 1px var(--needs-line); }
+.k-blocked i, .k-rejected i { background: var(--stuck); }
+.k-done i, .k-agreed i { background: var(--finished); }
+.k-superseded { color: var(--ink-3); text-decoration: line-through; }
+.kquote { margin: 8px 0 12px; padding: 8px 14px; border-left: 3px solid var(--line-2); color: var(--ink-2); font-size: 14.5px; overflow-wrap: anywhere; }
+.kquote small { display: block; margin-top: 3px; font-size: 13px; color: var(--ink-3); }
+.kitems { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.kitems li { padding: 11px 14px; border-radius: 12px; background: var(--card-2); border: 1px solid var(--line-soft); }
+.kitems .kquote { margin: 7px 0 0; }
+.kfull { overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.55; }
+.kjson { list-style: none; margin: 0; padding: 0; }
+.kmore > .kitems, .kmore > .ca { margin-top: 10px; }
+#ki-body .cwait, #ki-body .p-btn, #ki-body .kmore { margin-top: 14px; }
+.kmore summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--link); }
+.klines { display: grid; gap: 9px; font-size: 14.5px; }
+.klines p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.klines small { display: block; font-size: 12.5px; color: var(--ink-3); }
+.klines .kscreen { padding: 8px 12px; border-radius: 10px; background: var(--tint); }
+
+#tab-kafa { white-space: nowrap; }
+@media (max-width: 1400px) { .ktiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 900px) {
+  .ktiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ktwo { grid-template-columns: minmax(0, 1fr); }
+  .kbar .ranges { overflow-x: auto; }
+  .kbar .ranges button { flex: 1 0 auto; padding: 8px 12px; }
+  .kbar .kage { margin: 0 auto 0 2px; }
+  .kdata .card:has(> .kempty) { background: var(--card); border-radius: 18px; box-shadow: var(--shadow); }
+  .kfind { flex-basis: 100%; max-width: none; }
+  .kselbox { flex: 1 1 40%; max-width: none; }
+  .kstrip { grid-auto-columns: minmax(116px, 1fr); }
+  .kfind, .ksel { height: 44px; font-size: 16px; }
+  .ktable tbody tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ktable .kwide { width: auto; }
+  .ktable .kmid { min-width: 0; }
+  .ktable .knum { text-align: left; }
+  .ktable td { overflow-wrap: anywhere; }
+}
+@media (max-width: 600px) {
+  .ktable tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kline .p-btn { padding: 8px 12px; }
+  .kbar { gap: 10px; }
+  .kstrip button { padding: 10px 13px; }
+  .kchart { padding: 16px 16px 18px; }
+  .kbarrow { grid-template-columns: 84px minmax(0, 1fr) auto; }
+  .kempty { padding: 34px 18px; }
+}
+@media (max-width: 430px) { .tabs button { padding: 8px 4px; font-size: 14px; } }                          /* five tabs in one row */
+@media (max-width: 340px) { .tabs { gap: 0; } .tabs button { font-size: 13px; } }
+
+/* ---------- Remote User ---------- */
+.ru-btn[hidden] { display: none; }
+.ru-btn span { overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+#ru { max-width: 640px; }
+.ru-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.ru-user { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--card-2); }
+.ru-user.now { border-color: var(--working); box-shadow: inset 0 0 0 1px var(--working); }
+.ru-who { flex: 1 1 220px; min-width: 0; }
+.ru-who b, .ru-who small { display: block; overflow-wrap: anywhere; }
+.ru-who small { font-size: 13px; color: var(--ink-3); }
+.ru-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.ru-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-top: 18px; }
+.ru-form { display: grid; gap: 14px; }
+@media (max-width: 900px) {
+  .ru-btn { order: 5; flex: 1 1 100%; justify-content: center; }
+  #ru { max-width: none; }
+  .ru-form input { font-size: 16px; }
+}
