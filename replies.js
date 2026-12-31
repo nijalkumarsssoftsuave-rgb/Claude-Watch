@@ -28,9 +28,12 @@ function factOf(tool, input) {
 }
 
 class Replies {
-  /** sessions() gives the open sessions, folders() the Claude folders. hooks is the part that changes a settings file; tests bring their own. */
-  constructor({ dataDir, sessions = () => [], folders = () => [], hooks = setup, log = () => {}, grace = GRACE, settle = SETTLE, take = TAKE }) {
-    Object.assign(this, { sessions, folders, hooks, log, grace, settle, take });
+  /**
+   * sessions() gives the open sessions, folders() the Claude folders. mine(id) says whether a session belongs to the repo you follow:
+   * undefined means not known yet. hooks is the part that changes a settings file; tests bring their own.
+   */
+  constructor({ dataDir, sessions = () => [], mine = () => true, folders = () => [], hooks = setup, log = () => {}, grace = GRACE, settle = SETTLE, take = TAKE }) {
+    Object.assign(this, { sessions, mine, folders, hooks, log, grace, settle, take });
     this.file = path.join(dataDir, 'replies.json');
     this.facts = new Map();            // session id -> what a hook told about the open question or command
     this.waiting = new Map();          // session id -> a hook that waits for your reply
@@ -75,8 +78,8 @@ class Replies {
   // -------------------------------------------------------------- what the hooks tell and ask
 
   /**
-   * A session ended its turn or opened a question. The answer is {} at once if there is nothing to answer, or your reply once you
-   * have sent it. gone(f) calls f when the hook has ended by itself.
+   * A session ended its turn or opened a question. The answer is {} at once if there is nothing to answer or if it is about another
+   * repo, or your reply once you have sent it. gone(f) calls f when the hook has ended by itself.
    */
   hook(body, gone = () => {}) {
     const id = String(body.session || ''), input = body.input && typeof body.input === 'object' ? body.input : {};
@@ -96,7 +99,7 @@ class Replies {
     } else return {};
     const before = this.waiting.get(id);
     if (before) before.finish({});                                                  // the session has moved on
-    if (!questions.length) return {};
+    if (!questions.length || this.mine(id) === false) return {};
     // The same question keeps its key when Claude Watch was restarted, so what you typed so far stays on the page.
     const key = crypto.createHash('sha1').update(JSON.stringify([id, kind, questions])).digest('base64url').slice(0, 16);
     return new Promise(resolve => {
@@ -106,14 +109,15 @@ class Replies {
     });
   }
 
-  /** Called every few seconds: lets a hook go when you answered in Claude itself, or closed the session. */
+  /** Called every few seconds: lets a hook go when you answered in Claude itself, closed the session, or follow another repo. */
   tick() {
     if (!this.waiting.size && !this.facts.size) return;
     const now = Date.now(), byId = new Map(this.sessions().map(s => [s.id, s]));
     for (const [id, f] of this.facts) if (now - f.at > this.grace && (byId.get(id) || {}).state !== 'needs') this.facts.delete(id);
     for (const [id, w] of this.waiting) {
-      const s = byId.get(id);
-      if (s && s.state === 'needs' && (w.kind === 'stop' || WINDOWS.includes(s.why))) w.seen = true;
+      const s = byId.get(id), mine = this.mine(id);
+      if (mine === false || (mine === undefined && now - w.at > this.grace)) w.finish({});
+      else if (s && s.state === 'needs' && (w.kind === 'stop' || WINDOWS.includes(s.why))) w.seen = true;
       else if (w.seen || now - w.at > this.grace) w.finish({});
     }
   }

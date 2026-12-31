@@ -5,11 +5,13 @@
 """
 video-tools.py: the part of the Videos tab that needs more than Node.js. It runs on this computer only.
 
-    uv run --script video-tools.py prepare <job folder> [--fps 30] [--model large-v3-turbo] [--words "Kafa, Neon"]
+    uv run --script video-tools.py prepare <job folder> [--fps 10] [--model large-v3-turbo] [--words "Kafa, Neon"]
+    uv run --script video-tools.py frames <job folder> --fps 10 --update-manifest   (only new pictures: rename frames/ and look/ first)
+    uv run --script video-tools.py selftest                                         (checks the picture rule)
 
 The job folder holds source.mp4. This writes, next to it:
-    frames/t000012_033.jpg  pictures at up to 30 a second, minus those that look like the one before (12_033 = 12.033 s), at most 1280 px wide;
-                         where only a camera moves, one every 3 s (thin())
+    frames/t000012_033.jpg  pictures at up to 10 a second (videoFps), minus those that look like the one before (12_033 = 12.033 s), at most 1280 px wide;
+                         then only real changes at once, the pointer, icons and cameras at most one every 15 s (thin())
     audio.wav            the sound, mono 16 kHz (only when the video has sound)
     transcript.json      every spoken segment and word with its time
     transcript.txt       the same as lines "[mm:ss] text"
@@ -61,16 +63,32 @@ def probe(ff, src):
     }
 
 
-# Telling a camera from a screen (the user's plan, 2026-12-30): moving faces would make 30 pictures a second. The picture is looked at
-# in blocks (8x8 on a 640x360 grey copy). A block that changed in 2 pictures of a second, in at least 4 of the 17 seconds around a
-# moment, is "busy":
-# something keeps moving there, like a face on a camera (a scroll, a slide change or typing lasts a second or two). Busy areas are
-# widened by two blocks. A change in any other block (a slide, a table cell, a scroll, the outline that shows who speaks) keeps the
-# picture at once; a change only in busy blocks keeps at most one picture every 3 s. The last picture before the screen goes still
-# is always kept, so the end of a scroll or of typing is never lost.
+# Which pictures Claude reads (the user's plan, 2026-12-31: skip the meeting window, read what is shared). Each picture is compared with
+# the one before in blocks (8x8 on a 640x360 grey copy). Then:
+#   - screen furniture is ignored: a block that changes about once a second in at least 30% of all seconds, like the meeting timer;
+#   - a block that changed in 2 pictures of a second, in at least 4 of the 17 seconds around a moment, is "busy", widened by two blocks.
+#     Busy for half of the 2 minutes around it too, it is a camera (a face keeps moving all call long): capped like small changes.
+#     Busy only now and then, it is moving content (slides scrolled through, an animation): a real change there is kept once a second;
+#   - what is left is "solid" where a block and its 4 neighbours all changed. A real change (a slide, a scroll, a page, a shared screen
+#     starting or stopping, a menu) has at least SOLID solid blocks and is kept at once, at up to 10 a second. Thin or tiny changes (the
+#     pointer, a microphone icon, the outline that shows who speaks, a word typed, a table cell edited) and camera changes add up and are
+#     kept at most once every 15 s, always the latest picture before 15 s have passed, so an edit shows up at most 15 s later. Before a
+#     real change the last picture of the small changes is kept too, and after one the picture where the screen goes still.
+# At 30 a second without this rule a 64-minute Teams call kept 8,157 pictures, nearly all pointer, timer and icon moves.
 GREY_W, GREY_H, BLOCK = 640, 360, 8
 PIXEL_CHANGE, BLOCK_PIXELS = 24, 3                 # a block changed: at least 3 of its 64 pixels moved by more than 24 of 255
-BUSY_SLOTS, BUSY_SPAN, WIDEN, SLOT_FRAMES, CAMERA_EVERY, STILL = 4, 8, 2, 2, 3.0, 0.5
+BUSY_SLOTS, BUSY_SPAN, WIDEN, SLOT_FRAMES = 4, 8, 2, 2
+SOLID, SLOW_EVERY, FURNITURE, SETTLE, STILL = 12, 15.0, 0.3, 2.0, 0.5
+CAMERA_SPAN, CAMERA_SHARE, MOVING_EVERY = 60, 0.5, 1.0
+
+
+def solid(m):
+    """The blocks that changed together with their 4 neighbours: a thin line, the pointer or one row of text has none."""
+    e = m.copy()
+    e[1:-1, 1:-1] = m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
+    e[[0, -1], :] = False
+    e[:, [0, -1]] = False
+    return e
 
 
 def thin(times, masks):
@@ -83,36 +101,52 @@ def thin(times, masks):
     unpack = lambda m: np.unpackbits(m, count=rows * cols).reshape(rows, cols).astype(bool)
     last_slot = int(times[-1]) + 1
     per_slot = np.zeros((last_slot + 1, rows, cols), np.uint8)    # in how many pictures of each second a block changed
-    for t, m in zip(times, masks):
+    for t, m in zip(times[1:], masks[1:]):            # the first picture counts as all new: not a change of the screen
         k = int(t)
         per_slot[k] = np.minimum(per_slot[k] + unpack(m), 255)
-    slots = per_slot >= SLOT_FRAMES                   # a second counts for a block when it changed in 2 pictures of it, like a moving face;
-    #                                                   the outline that shows who speaks switches in one picture and never makes a block busy
+    seconds = last_slot + 1
+    once, twice = (per_slot >= 1).sum(axis=0), (per_slot >= SLOT_FRAMES).sum(axis=0)
+    furniture = (once >= FURNITURE * seconds) & (twice * 2 < once)   # changes about once a second, for a long time: a clock
+    slots = per_slot >= SLOT_FRAMES
     counts = np.cumsum(np.concatenate([np.zeros((1, rows, cols), np.int32), slots.astype(np.int32)]), axis=0)
 
-    def busy_at(t):
-        a, b = max(0, int(t) - BUSY_SPAN), min(last_slot, int(t) + BUSY_SPAN) + 1
-        busy = (counts[b] - counts[a]) >= BUSY_SLOTS
+    def widen(busy):
         for _ in range(WIDEN):                        # wider on every side: the edge of a moving head crosses a block only now and then
             w = busy.copy()
             w[1:] |= busy[:-1]; w[:-1] |= busy[1:]; w[:, 1:] |= busy[:, :-1]; w[:, :-1] |= busy[:, 1:]
             busy = w
         return busy
 
-    keep, last = [0], times[0]
-    union = np.zeros((rows, cols), bool)
+    def busy_at(t):
+        """(busy, camera) around second t: busy now, and busy for half of the two minutes around it."""
+        a, b = max(0, int(t) - BUSY_SPAN), min(last_slot, int(t) + BUSY_SPAN) + 1
+        busy = (counts[b] - counts[a]) >= BUSY_SLOTS
+        a, b = max(0, int(t) - CAMERA_SPAN), min(last_slot, int(t) + CAMERA_SPAN) + 1
+        camera = (counts[b] - counts[a]) >= CAMERA_SHARE * (b - a)
+        return widen(busy | camera), widen(camera)
+
+    keep, last, last_real = [0], times[0], -1e9
+    pending = np.zeros((rows, cols), bool)            # small changes not in a kept picture yet
     cache = {}
     for i in range(1, n):
         t = times[i]
-        busy = cache.get(int(t))
-        if busy is None:
-            busy = cache.setdefault(int(t), busy_at(t))
-        union |= unpack(masks[i])
-        if not union.any():
+        m = unpack(masks[i]) & ~furniture
+        got = cache.get(int(t))
+        if got is None:
+            got = cache.setdefault(int(t), busy_at(t))
+        busy, camera = got
+        real = solid(m & ~busy).sum() >= SOLID or (t - last_real >= MOVING_EVERY and solid(m & busy & ~camera).sum() >= SOLID)
+        if real:                                      # a real change: kept at once, and the screen as it was just before it
+            if pending.any() and keep[-1] != i - 1:
+                keep.append(i - 1)
+            keep.append(i); last = last_real = t; pending[:] = False
             continue
-        settles = i == n - 1 or times[i + 1] - t > STILL
-        if (union & ~busy).any() or t - last >= CAMERA_EVERY or settles:
-            keep.append(i); last = t; union[:] = False
+        pending |= m
+        if not pending.any():
+            continue
+        nxt = times[i + 1] if i + 1 < n else float("inf")
+        if nxt - last > SLOW_EVERY or (t - last_real <= SETTLE and nxt - t > STILL):
+            keep.append(i); last = t; pending[:] = False
     return keep
 
 
@@ -282,27 +316,116 @@ def prepare(job, fps, model, words=""):
     say(step="done", frames=len(pics), segments=segments, language=lang, duration=round(info["duration"], 1), seconds=manifest["seconds"])
 
 
+def update_manifest(job, pics, fps):
+    """Redo only the pictures of a job: manifest.json gets the new ones; the old manifest stays as manifest-<fps>fps.json."""
+    old = json.loads((job / "manifest.json").read_text(encoding="utf-8"))
+    base = f"manifest-{old.get('fps', 'old'):g}fps" if isinstance(old.get("fps"), (int, float)) else "manifest-old"
+    copy, k = job / f"{base}.json", 2
+    while copy.exists():
+        copy, k = job / f"{base}-{k}.json", k + 1
+    copy.write_text(json.dumps(old, indent=1), encoding="utf-8")
+    (job / "manifest.json").write_text(json.dumps({**old, "fps": fps, "frames": pics}, indent=1), encoding="utf-8")
+    say(step="done", frames=len(pics), manifest=str(copy.name))
+
+
+def selftest():
+    """thin() on made-up pictures: what a meeting window, a pointer, a slide, a scroll, a small edit and a camera do."""
+    import numpy as np
+    rows, cols = GREY_H // BLOCK, GREY_W // BLOCK
+
+    def pics(spec):                                   # spec: [(time, [(row0, row1, col0, col1), ...]), ...] changed areas per picture
+        times, masks = [], []
+        for t, areas in spec:
+            m = np.zeros((rows, cols), bool)
+            for r0, r1, c0, c1 in areas:
+                m[r0:r1, c0:c1] = True
+            times.append(t); masks.append(np.packbits(m))
+        return times, masks
+
+    def check(name, ok, info):
+        if not ok:
+            raise AssertionError(f"selftest {name}: {info}")
+
+    timer = (6, 7, 5, 7)                              # the meeting timer: two blocks, once a second
+    pointer = lambda k: (30 + k % 5, 32 + k % 5, 20 + k % 30, 22 + k % 30)
+    everything = (0, rows, 0, cols)
+
+    # 1. A meeting window where only the timer ticks, for two minutes: nothing but the first picture.
+    t, m = pics([(0.0, [everything])] + [(s + 0.0, [timer]) for s in range(1, 120)])
+    keep = thin(t, m)
+    check("timer", keep == [0], keep)
+
+    # 2. The pointer moves all the time for a minute (and the timer ticks): at most one picture every 15 s, and never more than 15 s late.
+    spec = [(0.0, [everything])] + [(round(k * 0.3, 1), [pointer(k)] + ([timer] if k % 3 == 0 else [])) for k in range(1, 200)]
+    t, m = pics(spec)
+    keep = thin(t, m)
+    gaps = [t[b] - t[a] for a, b in zip(keep, keep[1:])]
+    check("pointer", 4 <= len(keep) <= 6 and max(gaps) <= 15.0, (len(keep), gaps))
+
+    # 3. A new slide after a few pointer moves: the slide is kept at once, and so is the last picture before it.
+    spec = [(0.0, [everything]), (2.0, [pointer(1)]), (3.0, [pointer(2)]), (4.0, [(2, 42, 5, 75)]), (6.0, [pointer(3)])]
+    t, m = pics(spec)
+    keep = thin(t, m)
+    check("slide", 3 in keep and 2 in keep and 1 not in keep, keep)
+
+    # 4. A scroll of one second at 10 pictures a second, then the last small moves as it stops: every picture of it is kept.
+    spec = [(0.0, [everything])] + [(1.0 + k / 10, [(5, 40, 10, 70)]) for k in range(10)] + [(2.0, [(20, 22, 10, 30)]), (9.0, [pointer(1)])]
+    t, m = pics(spec)
+    keep = thin(t, m)
+    check("scroll", all(i in keep for i in range(1, 12)), keep)
+
+    # 5. A small edit in a table cell, then a still screen: the edit is kept, not lost behind the next picture a minute later.
+    spec = [(0.0, [everything]), (20.0, [(12, 14, 30, 36)]), (80.0, [pointer(1)])]
+    t, m = pics(spec)
+    keep = thin(t, m)
+    check("edit", 1 in keep, keep)
+
+    # 6. A face on a camera moves in 3 pictures a second for a minute: at most one picture every 15 s; a slide next to it is still kept.
+    face = (10, 22, 60, 72)
+    spec = [(0.0, [everything])] + [(round(k / 3, 3), [face]) for k in range(1, 180)]
+    spec[90] = (spec[90][0], [face, (5, 40, 2, 50)])
+    t, m = pics(spec)
+    keep = thin(t, m)
+    check("camera", 90 in keep and len(keep) <= 7, (len(keep), keep))
+
+    # 7. Slides scrolled through for 8 s (3 pictures a second) in an otherwise still minute: not a camera, about one picture a second.
+    spec = [(0.0, [everything])] + [(20.0 + k / 3, [(4, 40, 4, 60)]) for k in range(24)] + [(60.0, [pointer(1)])]
+    t, m = pics(spec)
+    keep = thin(t, m)
+    burst = [i for i in keep if 20.0 <= t[i] < 28.0]
+    check("slides", len(burst) >= 7 and keep[-2] == 24, (len(burst), keep))
+    print(json.dumps({"selftest": "ok"}))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prepare")
     p.add_argument("job")
-    p.add_argument("--fps", type=float, default=30.0)
+    p.add_argument("--fps", type=float, default=10.0)
     p.add_argument("--model", default="large-v3-turbo")
     p.add_argument("--words", default="", help="names and terms to spell right, comma separated")
     fr = sub.add_parser("frames")                     # only the pictures (frames/ and frames.json), for checks
     fr.add_argument("job")
-    fr.add_argument("--fps", type=float, default=30.0)
+    fr.add_argument("--fps", type=float, default=10.0)
+    fr.add_argument("--update-manifest", action="store_true", help="put the new pictures in manifest.json (a copy of the old one is kept)")
     sub.add_parser("ffmpeg")                           # prints where ffmpeg is, for tests
+    sub.add_parser("selftest")                         # checks thin() on made-up pictures (test/video.test.js runs it)
     a = ap.parse_args()
     try:
         if a.cmd == "ffmpeg":
             print(ffmpeg_exe())
+        elif a.cmd == "selftest":
+            selftest()
         elif a.cmd == "frames":
             job = Path(a.job).resolve()
+            if a.update_manifest and any((job / "frames").glob("*.jpg")):
+                raise RuntimeError("frames/ still has pictures: rename it first (for example to frames-30fps), nothing in data/ is deleted")
             ff = ffmpeg_exe()
             pics = frames(ff, job / "source.mp4", job / "frames", a.fps, probe(ff, job / "source.mp4")["duration"])
             (job / "frames.json").write_text(json.dumps(pics, indent=1), encoding="utf-8")
+            if a.update_manifest:
+                update_manifest(job, pics, a.fps)
         else:
             prepare(Path(a.job).resolve(), a.fps, a.model, a.words.strip())
     except Exception as e:  # noqa: BLE001 - every problem goes to the page as one line

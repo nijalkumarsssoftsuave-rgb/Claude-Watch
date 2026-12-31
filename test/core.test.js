@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('../core.js');
-const { tempDir, write, place, you, claude, result, apiError, title, lines, snapshot } = require('./helpers.js');
+const { repoFree, tempDir, write, place, you, claude, result, apiError, title, lines, repo, worktree, snapshot } = require('./helpers.js');
 
 const WIN = process.platform === 'win32';
 const MIN = 60_000;
@@ -207,26 +207,73 @@ test('details: your last request is found even when it is far back in a long log
 
 // ---------------------------------------------------------------- repos
 
-function repo(dir, branch = 'main') { write(path.join(dir, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`); return dir; }
-function worktree(main, name, dir, branch) {
-  const git = path.join(main, '.git', 'worktrees', name);
-  write(path.join(git, 'HEAD'), `ref: refs/heads/${branch}\n`);
-  write(path.join(git, 'gitdir'), `${path.join(dir, '.git').replace(/\\/g, '/')}\n`);
-  write(path.join(dir, '.git'), `gitdir: ${git.replace(/\\/g, '/')}\n`);
-  return dir;
-}
-
 test('a worktree counts under its main repo but keeps its own branch, also after it is deleted', t => {
   const dir = tempDir(), main = repo(path.join(dir, 'shop')), wt = worktree(main, 'fix', path.join(dir, 'shop-fix'), 'fix/price');
   const repos = new core.Repos();
   const a = repos.resolve(path.join(main, 'src')), b = repos.resolve(wt);
   assert.deepEqual([a.name, b.name, a.key === b.key], ['shop', 'shop', true]);
   assert.deepEqual([repos.branch(a), repos.branch(b)], ['main', 'fix/price']);
+  assert.deepEqual([a.tree, b.tree], [null, { key: core.pathKey(wt), name: 'shop-fix', root: wt }], 'and it is known which worktree it is');
   fs.rmSync(wt, { recursive: true });
   assert.equal(new core.Repos().find(main).name, 'shop');
   const later = new core.Repos();
   later.find(main);
-  assert.equal(later.find(path.join(wt, 'src')).key, a.key, 'the main repo still lists it');
+  const gone = later.find(path.join(wt, 'src'));
+  assert.deepEqual([gone.key, gone.tree.name], [a.key, 'shop-fix'], 'the main repo still lists it');
+});
+
+test('worktrees in all kinds of places belong to their repo', () => {
+  const dir = tempDir(repoFree(__dirname)), shop = repo(path.join(dir, 'shop')), repos = new core.Repos();         // not in the temporary folder: that is a special case in core.js
+  const is = (r, name, at) => assert.deepEqual([r.name, r.root, r.isRepo, r.tree && [r.tree.name, r.tree.root]], ['shop', shop, true, name && [name, at]]);
+  // Inside the repo, where Claude Code makes them: there, and deleted. Then even git does not have to know it.
+  const inside = worktree(shop, 'red', path.join(shop, '.claude', 'worktrees', 'red'));
+  is(repos.resolve(path.join(inside, 'src')), 'red', inside);
+  const gone = path.join(shop, '.claude', 'worktrees', 'blue');
+  is(repos.resolve(path.join(gone, 'src')), 'blue', gone);
+  is(repos.resolve(path.join(shop, 'src')), null);
+  // Some tools call every worktree folder like the repo. Then the folder above it tells them apart.
+  const same = worktree(shop, 'shop1', path.join(dir, 'trees', 'a1b2', 'shop'));
+  is(repos.resolve(same), 'a1b2/shop', same);
+  // Git has forgotten this one ("git worktree prune"), but the command that made it is in a log.
+  const old = path.join(dir, 'shop-old');
+  assert.equal(repos.resolve(path.join(old, 'src')).isRepo, false);
+  repos.hear([[core.pathKey(old), shop]]);
+  is(repos.resolve(path.join(old, 'src')), 'shop-old', old);
+  is(new core.Repos([], [[core.pathKey(old), shop]]).resolve(old), 'shop-old', old);
+  repo(old);
+  is(new core.Repos([], [[core.pathKey(old), shop]]).resolve(path.join(shop, 'x')), null);
+  assert.equal(new core.Repos([], [[core.pathKey(old), shop]]).resolve(old).root, old, 'what is there now is stronger than an old command');
+});
+
+test('a bare repo with its worktrees next to it is one repo, and so is a submodule', () => {
+  const dir = tempDir(repoFree(__dirname)), git = (at, name, wt) => {
+    write(path.join(at, 'worktrees', name, 'HEAD'), `ref: refs/heads/${name}\n`);
+    write(path.join(at, 'worktrees', name, 'gitdir'), `${path.join(wt, '.git')}\n`);
+    write(path.join(wt, '.git'), `gitdir: ${path.join(at, 'worktrees', name)}\n`);
+    return wt;
+  };
+  // shop/.bare is the repo, and the file shop/.git points to it.
+  const shop = path.join(dir, 'shop'), main = git(path.join(shop, '.bare'), 'main', path.join(shop, 'main')), fix = git(path.join(shop, '.bare'), 'fix', path.join(shop, 'fix'));
+  write(path.join(shop, '.bare', 'HEAD'), 'ref: refs/heads/main\n');
+  write(path.join(shop, '.git'), 'gitdir: ./.bare\n');
+  const repos = new core.Repos();
+  assert.deepEqual([main, path.join(fix, 'src'), shop].map(d => repos.resolve(d)).map(r => [r.name, r.root, r.tree && r.tree.name]), [['shop', shop, 'main'], ['shop', shop, 'fix'], ['shop', shop, null]]);
+  assert.equal(repos.branch(repos.resolve(fix)), 'fix');
+  fs.rmSync(fix, { recursive: true });
+  const later = new core.Repos();
+  later.resolve(shop);
+  assert.deepEqual([later.resolve(fix).name, later.resolve(fix).tree.name], ['shop', 'fix']);
+  // blog.git is the repo, its worktree is somewhere else.
+  const blog = path.join(dir, 'blog.git'), wt = git(blog, 'main', path.join(dir, 'blog'));
+  const b = repos.resolve(wt);
+  assert.deepEqual([b.name, b.root, b.tree.name], ['blog', blog, `${path.basename(dir)}/blog`]);
+  // The git folder of the submodule shop2/lib is inside shop2.
+  const shop2 = repo(path.join(dir, 'shop2')), lib = path.join(shop2, 'lib'), hidden = path.join(shop2, '.git', 'modules', 'lib');
+  write(path.join(hidden, 'config'), '[core]\n\tbare = false\n\tworktree = ../../../lib\n');
+  write(path.join(hidden, 'HEAD'), 'ref: refs/heads/main\n');
+  write(path.join(lib, '.git'), 'gitdir: ../.git/modules/lib\n');
+  const next = git(hidden, 'next', path.join(dir, 'lib-next'));
+  assert.deepEqual([lib, next, shop2].map(d => repos.resolve(d)).map(r => [r.name, r.root, r.tree && r.tree.name]), [['lib', lib, null], ['lib', lib, 'lib-next'], ['shop2', shop2, null]]);
 });
 
 test('the same folder written differently is the same repo', t => {
@@ -240,7 +287,7 @@ test('the same folder written differently is the same repo', t => {
 
 test('a session in a folder full of repos belongs to the repo it works on', t => {
   // The temporary folder of Windows is a special case in core.js, so stay out of it here.
-  const dir = tempDir(__dirname);
+  const dir = tempDir(repoFree(__dirname));
   const shop = repo(path.join(dir, 'shop')), blog = repo(path.join(dir, 'blog'));
   fs.mkdirSync(path.join(dir, 'reports', '2026-12-24'), { recursive: true });
   const repos = new core.Repos();
@@ -250,7 +297,7 @@ test('a session in a folder full of repos belongs to the repo it works on', t =>
   assert.equal(use({ command: 'git -C blog log' }), 'blog');
   assert.equal(use({ command: 'echo hello' }, repos.resolve(shop)), 'shop', 'otherwise the last repo');
   assert.equal(use({ command: 'curl https://example.com/shopping' }), path.basename(dir));
-  const far = repo(path.join(tempDir(__dirname), 'far away')), web = repo(path.join(path.dirname(far), 'web'));
+  const far = repo(path.join(tempDir(repoFree(__dirname)), 'far away')), web = repo(path.join(path.dirname(far), 'web'));
   assert.equal(use({ command: `cd "${far}" && node ./x/y.js` }), 'far away', 'a repo somewhere else');
   assert.equal(use({ file_path: path.join(far, 'src', 'new.js'), content: 'a / b, /api/users and </div>' }), 'far away');
   if (!WIN && !web.includes(' ')) for (const c of [`cd ${web} && node ./x/y.js`, `docker run -v ${web}:/app x`, `cat < ${web}/a.txt; ls /`, `A=${web}/a node b.js`]) assert.equal(use({ command: c }), 'web', c);
@@ -362,4 +409,22 @@ test('a process number that Windows gave to another program is not our session',
   p.verify();
   for (let i = 0; i < 200 && p.alive(process.pid, '1'); i++) await new Promise(r => setTimeout(r, 50));
   assert.equal(p.alive(process.pid, '1'), false, 'the start time is wrong, so it is another program');
+});
+
+test('the Claude folders of this user, and what each one needs to be used', () => {
+  const home = place('users/me'), other = place('users/sam'), far = place('elsewhere/claude-copy');
+  const own = core.ownFolders([path.join(home, '.claude'), path.join(home, '.claude-work'), path.join(other, '.claude'), far], home);
+  assert.deepEqual(own, [{ folder: path.join(home, '.claude'), dir: '' }, { folder: path.join(home, '.claude-work'), dir: path.join(home, '.claude-work') }, { folder: far, dir: far }], 'not the folder of somebody else');
+  assert.deepEqual(core.ownFolders([], home), []);
+});
+
+test('a pull request that Claude noted in the log, only with a real web address', () => {
+  const line = (prUrl, prNumber = 7) => Buffer.from(JSON.stringify({ type: 'pr-link', sessionId: 's', prNumber, prUrl, prRepository: 'example/shop', timestamp: '2026-12-30T10:00:00.000Z' }));
+  assert.deepEqual(core.parseEntry(line('https://github.com/example/shop/pull/7')), { type: 'pr', url: 'https://github.com/example/shop/pull/7', n: 7 });
+  assert.deepEqual(core.parseEntry(line('https://git.example.com/shop/-/merge_requests/3', 'x')), { type: 'pr', url: 'https://git.example.com/shop/-/merge_requests/3', n: 0 });
+  for (const bad of ['javascript:alert(1)', 'http://github.com/example/shop/pull/7', 'https://x.example/a b', 'https://x.example/"><script>', `https://x.example/${'a'.repeat(400)}`, '', undefined, 7]) assert.equal(core.parseEntry(line(bad)), null, String(bad));
+  const dir = tempDir(), file = write(path.join(dir, 's.jsonl'), lines([you(1000, 'open a pull request'), claude(2000, 'm1', { text: 'Done.' }), JSON.parse(line('https://github.com/example/shop/pull/7').toString()), JSON.parse(line('https://github.com/example/shop/pull/8', 8).toString())]));
+  const log = new core.SessionLog(file);
+  log.update();
+  assert.deepEqual([log.pr, log.lastTs], [{ url: 'https://github.com/example/shop/pull/8', n: 8 }, 2000], 'the newest one, and it does not count as activity');
 });

@@ -6,10 +6,12 @@
   <meta name="theme-color" content="#e4ecf4">
   <title>Claude Watch</title>
   <link id="favicon" rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="manifest" href="app.webmanifest" crossorigin="use-credentials">
   <link rel="stylesheet" href="style.css">
   <script src="theme.js"></script>
   <script src="app.js" defer></script>
+  <script src="jira.js" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -32,7 +34,11 @@
     <symbol id="i-video" viewBox="0 0 24 24"><rect x="2.500" y="6" width="13" height="12" rx="2.500"/><path d="m15.500 10.500 6-3.500v10l-6-3.500"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.500 4.500 0 0 0 6.400 0l3-3a4.500 4.500 0 0 0-6.400-6.400l-1 1M14 10a4.500 4.500 0 0 0-6.400 0l-3 3a4.500 4.500 0 0 0 6.400 6.400l1-1"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3.500a6 6 0 0 1-12 0ZM12 17.500V21"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6.500" y="2.500" width="11" height="19" rx="2.500"/><path d="M10.500 18.500h3"/></symbol>
+    <symbol id="i-again" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14.400-4.800L20 9M20 4v5h-5M20 12a8 8 0 0 1-14.400 4.800L4 15M4 20v-5h5"/></symbol>
+    <symbol id="i-out" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
   </svg>
 
   <header class="top" id="top">
@@ -50,11 +56,13 @@
         <button type="button" id="tab-videos">Videos</button>
         <button type="button" id="tab-chat">Chat</button>
         <button type="button" id="tab-kafa">Kafa Brain</button>
+        <button type="button" id="tab-jira">Jira</button>
+        <button type="button" id="tab-tools">Connectors &amp; skills</button>
       </nav>
       <div class="tools">
-        <select id="repo" aria-label="Show one repo"><option value="">All repos</option></select>
+        <select id="repo" aria-label="Show one repo" hidden><option value="">All repos</option></select>
         <label id="findbox" class="find"><svg><use href="#i-find"/></svg><input id="find" type="search" placeholder="Find a session" aria-label="Find a session. Press / to jump here" autocomplete="off"></label>
-        <button type="button" id="alerts" class="tool" aria-pressed="false"><svg><use href="#i-bell"/></svg><span>Alerts off</span></button>
+        <button type="button" id="alerts" class="tool" aria-pressed="false" aria-haspopup="dialog"><svg><use href="#i-bell"/></svg><span>Alerts off</span></button>
         <button type="button" id="phonebtn" class="tool round" aria-label="Your phone" title="Your phone" hidden><svg><use href="#i-phone"/></svg></button>
         <button type="button" id="theme" class="tool round" aria-label="Switch to dark colours"><svg class="moon"><use href="#i-moon"/></svg><svg class="sun"><use href="#i-sun"/></svg></button>
         <span id="live" class="live"><svg class="ring" viewBox="0 0 20 20"><circle class="track" cx="10" cy="10" r="7.500"/><circle class="fill" cx="10" cy="10" r="7.500"/></svg><span id="live-text">Live</span></span>
@@ -65,8 +73,24 @@
   <p id="banner" class="banner" role="alert" hidden></p>
 
   <main>
+    <section id="setup" class="setup" aria-labelledby="u-title" hidden>
+      <h2 id="u-title">What do you want to follow?</h2>
+      <p id="u-lead">Claude Watch can show all your repos, or only one repo with all its worktrees. A folder with many repos is fine too.</p>
+      <form id="u-form">
+        <p id="u-reading" class="reading" hidden></p>
+        <div id="u-list" class="picks" role="radiogroup" aria-labelledby="u-title"></div>
+        <button type="button" id="u-all" class="more" hidden></button>
+        <label id="u-own" for="u-folder">Or type a folder</label>
+        <input id="u-folder" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="u-hint">
+        <small id="u-hint">A worktree or a folder inside the repo is fine too.</small>
+        <p id="u-bad" class="p-warn" role="alert" hidden></p>
+        <div class="u-go"><button id="u-go" class="p-btn main" disabled>Follow</button><button type="button" id="u-cancel" class="p-btn" hidden>Cancel</button></div>
+      </form>
+    </section>
+
     <section id="now" aria-label="Now">
       <div id="usage" class="usage" role="group" aria-label="Claude usage" hidden></div>
+      <button type="button" id="conns" class="conns" aria-haspopup="dialog" hidden></button>
       <div id="board" class="board loading"></div>
       <div id="extras" class="extras"></div>
     </section>
@@ -173,12 +197,63 @@
         </div>
       </div>
     </section>
+
+    <section id="tools" aria-label="Connectors and skills" hidden>
+      <div class="xparts" role="group" aria-label="What to show">
+        <button type="button" id="x-go-conns" aria-pressed="true">Connectors</button>
+        <button type="button" id="x-go-skills" aria-pressed="false">Skills</button>
+      </div>
+      <div class="xcard" id="x-part-conns">
+        <h2>Connectors on your computer</h2>
+        <p id="x-clead" class="r-lead"></p>
+        <div id="x-conns"></div>
+      </div>
+      <div class="xcard" id="x-part-skills" hidden>
+        <h2>Skills used on your computer</h2>
+        <p id="x-slead" class="r-lead"></p>
+        <div id="x-bar" class="jbar"></div>
+        <div id="x-skills"></div>
+      </div>
+    </section>
+
+    <section id="jira" aria-label="Jira" hidden>
+      <div id="j-bar" class="jbar" hidden></div>
+      <div id="j-state"></div>
+      <div id="j-lines"></div>
+      <div id="j-chips" class="jchips" role="group" aria-label="Status" hidden></div>
+      <div id="j-wrap" class="jwrap" hidden>
+        <div id="j-board" class="jboard"></div>
+        <button type="button" id="j-left" class="jgo left" aria-label="Show the statuses on the left"><svg><use href="#i-next"/></svg></button>
+        <button type="button" id="j-right" class="jgo right" aria-label="Show more statuses"><svg><use href="#i-next"/></svg></button>
+      </div>
+    </section>
   </main>
 
   <footer id="foot"></footer>
   <button type="button" id="totop" class="totop" aria-label="Back to top"><svg><use href="#i-up"/></svg></button>
   <div id="toasts" class="toasts"></div>
 
+  <dialog id="alertset" aria-labelledby="a-title">
+    <div class="sheet">
+      <header>
+        <div id="a-state"></div>
+        <button type="button" id="a-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="a-title">Alerts</h2>
+      <div id="a-body"></div>
+    </div>
+  </dialog>
+  <dialog id="connset" aria-labelledby="c-title">
+    <div class="sheet">
+      <header>
+        <div id="c-state"></div>
+        <button type="button" id="c-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="c-title">Connectors on your computer</h2>
+      <p id="c-lead" class="r-lead"></p>
+      <div id="c-body"></div>
+    </div>
+  </dialog>
   <dialog id="session" aria-labelledby="s-title">
     <div class="sheet">
       <header>
@@ -187,6 +262,16 @@
       </header>
       <h2 id="s-title"></h2>
       <div id="s-body"></div>
+    </div>
+  </dialog>
+  <dialog id="ticket" aria-labelledby="t-title">
+    <div class="sheet">
+      <header>
+        <div id="t-state"></div>
+        <button type="button" id="t-close" class="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+      </header>
+      <h2 id="t-title"></h2>
+      <div id="t-body"></div>
     </div>
   </dialog>
   <dialog id="phone" aria-labelledby="p-title">
