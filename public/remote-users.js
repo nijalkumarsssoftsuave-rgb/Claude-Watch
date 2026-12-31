@@ -116,8 +116,8 @@
   $('ru-close').onclick = () => box().close();
   box().onclick = e => { if (e.target === box()) box().close(); };
   box().onkeydown = e => e.stopPropagation();                   // "/" and Escape also mean something on the page below
-  // Videos, Chat and Kafa Brain belong to each person's own computer.
-  if (me) for (const id of ['tab-videos', 'tab-chat', 'tab-kafa']) $(id).hidden = true;
+  // Videos, Chat, Kafa Brain, Jira and Connectors & skills belong to each person's own computer.
+  if (me) for (const id of ['tab-videos', 'tab-chat', 'tab-kafa', 'tab-jira', 'tab-tools']) $(id).hidden = true;
   // The button is only for the computer where Claude Watch runs: the server answers nobody else. It also says whose page this is.
   ask().then(r => {
     users = r.users;

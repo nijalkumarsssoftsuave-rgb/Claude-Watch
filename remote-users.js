@@ -43,7 +43,7 @@ function ngrokOrigin(text) {
 /** Another computer's sessions for looking only: no reply box and no "set it up" hint, whatever that computer allows its phones. */
 function viewOnly(body) {
   const data = JSON.parse(body);
-  for (const s of Array.isArray(data.sessions) ? data.sessions : [data]) if (s && typeof s === 'object') { delete s.ask; delete s.hint; }
+  for (const s of Array.isArray(data.sessions) ? data.sessions : [data]) if (s && typeof s === 'object') { delete s.ask; delete s.hint; delete s.ticket; }
   return JSON.stringify(data);
 }
 
